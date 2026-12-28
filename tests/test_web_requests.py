@@ -39,6 +39,10 @@ class OtherSites(WebTestCase):
                     self.assertEqual(response.status_code, 403)
         self.assertEqual(len(db.list_users()), 3)
 
+    def test_the_refusal_says_what_a_proxy_has_to_change(self):
+        response = self.client().post("/login", headers={"Origin": "https://siem.example"})
+        self.assertIn("Host header", response.json["error"])
+
     def test_our_own_pages_and_tools_still_work(self):
         client = self.client("root")
         for headers in ({}, {"Origin": "http://localhost"}):

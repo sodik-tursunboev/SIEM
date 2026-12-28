@@ -138,7 +138,8 @@ def _refuse_other_sites():
         return
     origin = request.headers.get("Origin")
     if origin is not None and urlsplit(origin).netloc != request.host:
-        return jsonify({"error": "request came from another site"}), 403
+        return jsonify({"error": f"request came from another site: {origin} is not {request.host}. "
+                                 "If a reverse proxy is in front, it must pass on the Host header."}), 403
 
 
 @app.before_request
