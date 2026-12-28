@@ -16,7 +16,10 @@ DB_PATH = paths.data_path("siem.db")
 
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH)
+    # The web server, the collector and the syslog listener all write to this
+    # file. Python's default is to give up after 5 seconds with "database is
+    # locked", which is an event lost, so wait longer than that.
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row  # lets us access columns by name
     return conn
 
@@ -25,6 +28,10 @@ def init_db():
     """Create tables if they don't already exist. Safe to call every startup."""
     conn = get_connection()
     cur = conn.cursor()
+
+    # Write-ahead logging: a slow search or export no longer blocks the
+    # threads that store events. The setting is kept in the database file.
+    cur.execute("PRAGMA journal_mode=WAL")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS bas_test_runs (
@@ -228,6 +235,18 @@ def init_db():
             notes TEXT
         )
     """)
+
+    # The detection rules run these lookups for every stored event. Without
+    # an index each one reads the whole table, so a full database (or a flood
+    # of syslog messages) slows detection down until events are dropped.
+    for index in (
+        "logs_timestamp ON logs (timestamp)",
+        "logs_user_event ON logs (user, event_id)",
+        "alerts_user_time ON alerts (related_user, timestamp)",
+        "alerts_ip_time ON alerts (related_ip, timestamp)",
+        "login_attempts_time ON login_attempts (timestamp)",
+    ):
+        cur.execute(f"CREATE INDEX IF NOT EXISTS {index}")
 
     conn.commit()
     conn.close()
@@ -873,7 +892,9 @@ def search_logs(source=None, event_type=None, search=None,
 def get_logs_since(minutes: int):
     conn = get_connection()
     since = (datetime.utcnow() - timedelta(minutes=minutes)).isoformat()
-    rows = conn.execute("SELECT * FROM logs WHERE timestamp >= ? ORDER BY id ASC", (since,)).fetchall()
+    # "+id" keeps SQLite on the timestamp index. With a plain "ORDER BY id" it
+    # walks the whole table in id order to save itself the sort.
+    rows = conn.execute("SELECT * FROM logs WHERE timestamp >= ? ORDER BY +id ASC", (since,)).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
