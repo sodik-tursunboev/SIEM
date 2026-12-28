@@ -57,10 +57,13 @@ def _storable(value):
     return value.encode("utf-8", "backslashreplace").decode("utf-8").replace("\x00", "\\x00")
 
 
-def save_event(source, event_id, event_type, user, source_ip, host, message, timestamp=None):
+def save_event(source, event_id, event_type, user, source_ip, host, message, timestamp=None,
+               sender_ip=None):
     """Insert a log, then immediately run detection rules against it.
     timestamp can be overridden (ISO string) to backdate demo events when
-    building a realistic history for the anomaly-detection baseline."""
+    building a realistic history for the anomaly-detection baseline.
+    sender_ip is the address a remote event really came from. Its host field is
+    only what the sender claims, and nothing proves that claim."""
     entry = {
         "timestamp": timestamp or datetime.utcnow().isoformat(),
         "source": source,
@@ -70,6 +73,7 @@ def save_event(source, event_id, event_type, user, source_ip, host, message, tim
         "source_ip": source_ip,
         "host": host,
         "message": message,
+        "sender_ip": sender_ip,
     }
     entry = {name: _storable(value) for name, value in entry.items()}
     log_id = db.insert_log(entry)

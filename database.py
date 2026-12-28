@@ -62,9 +62,12 @@ def init_db():
             user TEXT,
             source_ip TEXT,
             host TEXT,
-            message TEXT
+            message TEXT,
+            sender_ip TEXT               -- address that delivered it, for remote events
         )
     """)
+    if "sender_ip" not in {row["name"] for row in cur.execute("PRAGMA table_info(logs)")}:
+        cur.execute("ALTER TABLE logs ADD COLUMN sender_ip TEXT")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS alerts (
@@ -255,11 +258,12 @@ def init_db():
 
 def insert_log(entry: dict) -> int:
     """Insert one collected log event. Returns the new row's id."""
+    entry = {"sender_ip": None, **entry}
     conn = get_connection()
     cur = conn.cursor()
     cur.execute("""
-        INSERT INTO logs (timestamp, source, event_id, event_type, user, source_ip, host, message)
-        VALUES (:timestamp, :source, :event_id, :event_type, :user, :source_ip, :host, :message)
+        INSERT INTO logs (timestamp, source, event_id, event_type, user, source_ip, host, message, sender_ip)
+        VALUES (:timestamp, :source, :event_id, :event_type, :user, :source_ip, :host, :message, :sender_ip)
     """, entry)
     conn.commit()
     log_id = cur.lastrowid

@@ -38,6 +38,7 @@ LOG_FIELDS = {
     "source": "source",
     "eventtype": "event_type", "event_type": "event_type",
     "message": "message",
+    "sender": "sender_ip",
 }
 
 ALERT_FIELDS = {
