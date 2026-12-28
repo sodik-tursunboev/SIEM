@@ -16,7 +16,7 @@ from flask import Flask
 import ai_summary
 import database as db
 import notifier
-from detect_support import DetectionTestCase
+from detect_support import DetectionTestCase, sign_in
 
 SAME = {"Sec-Fetch-Site": "same-origin"}
 
@@ -36,9 +36,7 @@ class AiSummary(DetectionTestCase):
         app.secret_key = "t"
         app.register_blueprint(ai_summary.bp)
         self.client = app.test_client()
-        db.create_user("ana", "x", "Analyst")
-        with self.client.session_transaction() as s:
-            s.update(user_id=1, username="ana", role="Analyst")
+        sign_in(app, self.client)
 
     def alert(self, name="Rule", severity="Low", description="d", user="bob"):
         db.insert_alert({"timestamp": datetime.utcnow().isoformat(), "rule_name": name, "severity": severity,

@@ -14,6 +14,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from xml.sax.saxutils import escape
 
+from flask import session
+
+import auth
 import collector
 import database as db
 import forwarder
@@ -55,6 +58,16 @@ def process(command_line, image=r"C:\Windows\System32\cmd.exe",
             parent=r"C:\Windows\explorer.exe", user=r"LAB\bob"):
     """Sysmon process creation, through the forwarder."""
     return forwarded("Sysmon", 1, CommandLine=command_line, Image=image, ParentImage=parent, User=user)
+
+
+def sign_in(app, client, username="ana", role="Analyst"):
+    """Logs a new user in the way /login does."""
+    db.create_user(username, "x", role)
+    with app.test_request_context():
+        auth.start_session(db.get_user_by_username(username))
+        signed_in = dict(session)
+    with client.session_transaction() as s:
+        s.update(signed_in)
 
 
 class DetectionTestCase(unittest.TestCase):

@@ -13,7 +13,7 @@ from flask import Flask
 
 import database as db
 import sigma_rules
-from detect_support import DetectionTestCase, forwarded, local_sysmon, process
+from detect_support import DetectionTestCase, forwarded, local_sysmon, process, sign_in
 
 EVENT = process(r"powershell.exe -nop -c whoami | iex", image=r"C:\Windows\System32\powershell.exe",
                 parent=r"C:\Office\WINWORD.EXE", user=r"LAB\bob")
@@ -136,9 +136,7 @@ class RuleFiles(DetectionTestCase):
         app.secret_key = "t"
         app.register_blueprint(sigma_rules.bp)
         self.client = app.test_client()
-        db.create_user("ana", "x", "Analyst")
-        with self.client.session_transaction() as s:
-            s.update(user_id=1, username="ana", role="Analyst")
+        sign_in(app, self.client)
 
     def save(self, text):
         return self.client.post("/api/sigma", json={"yaml": text})

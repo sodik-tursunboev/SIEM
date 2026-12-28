@@ -83,7 +83,7 @@ RENDERED_LABELS = {
 }
 # The one-line texts collector.py builds from local Sysmon events.
 LOCAL_SYSMON_RES = [re.compile(p, re.DOTALL) for p in (
-    r"Sysmon ProcessCreate: (?P<Image>.*?) \| CommandLine: (?P<CommandLine>.*)$",
+    r"Sysmon ProcessCreate: (?P<Image>[^|]*) \| (?:ParentImage: (?P<ParentImage>[^|]*) \| )?CommandLine: (?P<CommandLine>.*)$",
     r"Sysmon ProcessAccess: (?P<SourceImage>.*?) accessed (?P<TargetImage>.*?) \| GrantedAccess: (?P<GrantedAccess>.*)$",
     r"Sysmon CreateRemoteThread: (?P<SourceImage>.*?) injected into (?P<TargetImage>.*?) \| StartAddress: (?P<StartAddress>.*)$",
     r"Sysmon DnsQuery: (?P<Image>.*?) queried (?P<QueryName>.*)$",
@@ -209,8 +209,11 @@ def _message_values(field: str, message: str) -> list:
     value = r"(.*?)(?= \| [A-Za-z]+=|$)" if field == "CommandLine" else r"([^|\r\n]*)"
     for name in FIELD_SYNONYMS.get(field, (field,)):
         values += re.findall(rf"(?:^| \| ){re.escape(name)}={value}", message, re.DOTALL)
-    for local in LOCAL_SYSMON_RES if len(message) <= 500 else ():  # collector.py's own limit
-        m = local.match(message)
+    for local in LOCAL_SYSMON_RES:
+        # collector.py cuts all of these at 500 characters except the first,
+        # which carries a whole command line. Longer ones are not its work, and
+        # matching them takes time that grows with the square of the length.
+        m = local.match(message) if local is LOCAL_SYSMON_RES[0] or len(message) <= 500 else None
         if m and m.groupdict().get(field) is not None:
             values.append(m.group(field))
     if field in RENDERED_LABELS:
