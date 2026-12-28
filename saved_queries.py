@@ -54,9 +54,10 @@ def api_list_saved_queries():
 @bp.route("/api/saved-queries", methods=["POST"])
 @auth.role_required("Analyst")
 def api_create_saved_query():
-    data = request.get_json(silent=True) or {}
-    name = (data.get("name") or "").strip()
-    query_text = (data.get("query_text") or "").strip()
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
+    name, query_text = (value.strip() if isinstance(value, str) else ""
+                        for value in (data.get("name"), data.get("query_text")))
     if not name or not query_text:
         return jsonify({"error": "Both a name and a query are required."}), 400
     db.create_saved_query(name, query_text, session.get("username", "unknown"))
