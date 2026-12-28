@@ -105,5 +105,35 @@ class CommandVariants(DetectionTestCase):
         self.assertSilent("Suspicious Process Execution", process("tool /add net user"))
 
 
+class Masquerading(DetectionTestCase):
+    def test_wrong_folder_fires_whatever_else_the_event_mentions(self):
+        for kwargs in (dict(parent=r"C:\Windows\System32\cmd.exe"), {}):
+            self.assertFires("Process Masquerading", process(
+                r"svchost.exe C:\Windows\System32\x", image=r"C:\Users\Public\svchost.exe", **kwargs))
+        self.assertFires("Process Masquerading", process("x", image=r"C:\Users\bob\System32\lsass.exe"))
+        self.assertFires("Process Masquerading", process(
+            r"x | Image=C:\Windows\System32\svchost.exe", image=r"C:\Temp\svchost.exe"))
+        self.assertFires("Process Masquerading", local_sysmon(
+            1, "Image: C:\\Temp\\lsass.exe\nCommandLine: C:\\Windows\\System32\\a\nUser: LAB\\bob\n"))
+
+    def test_naming_a_system_process_is_not_masquerading(self):
+        self.assertSilent("Process Masquerading", process("procdump -ma lsass.exe out.dmp", image=r"C:\t\procdump.exe"))
+        self.assertSilent("Process Masquerading", process("svchost.exe", image=r"C:\Windows\SysWOW64\svchost.exe"))
+        self.assertSilent("Process Masquerading", process("x", image=r"C:\tools\notsvchost.exe"))
+
+
+class OfficeChild(DetectionTestCase):
+    WORD = r"C:\Program Files\Microsoft Office\root\WINWORD.EXE"
+
+    def test_fake_parent_in_the_command_line_does_not_hide_the_real_one(self):
+        self.assertFires("Office -> Shell", process("cmd.exe /c calc & rem parentimage=x", parent=self.WORD))
+
+    def test_native_4688_creator_process(self):
+        text = ("Process Information:\r\n\tNew Process Name:\tC:\\Windows\\System32\\cmd.exe\r\n"
+                f"\tCreator Process Name:\t{self.WORD}\r\n\tProcess Command Line:\tcmd.exe /c calc\r\n")
+        self.assertFires("Office -> Shell", local_event(4688, ["S", "bob"], text))
+        self.assertSilent("Office -> Shell", process("cmd.exe /c calc"))
+
+
 if __name__ == "__main__":
     unittest.main()

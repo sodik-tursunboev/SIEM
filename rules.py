@@ -678,6 +678,10 @@ def rule_unsecured_credential_search(new_log: dict):
 MASQUERADE_SYSTEM_NAMES = ["svchost.exe", "lsass.exe", "csrss.exe", "winlogon.exe", "services.exe"]
 
 
+# SysWOW64 holds the genuine 32-bit svchost.exe; WinSxS is the component store.
+SYSTEM_BINARY_FOLDER_RE = re.compile(r"^(?:\\\?\?\\)?(?:[a-z]:\\windows|\\systemroot)\\(?:system32\\|syswow64\\|winsxs\\.+\\)[^\\]+$")
+
+
 def rule_masquerading(new_log: dict):
     """A process named after a core Windows system binary but NOT running
     from its expected System32 location is a classic, high-confidence
@@ -687,8 +691,17 @@ def rule_masquerading(new_log: dict):
     if new_log["event_id"] != EVENT_PROCESS_CREATED:
         return None
     message = (new_log.get("message") or "").lower()
+    # Judge the path of the new process itself. The rest of the event (command
+    # line, parent process) nearly always mentions system32 somewhere, which
+    # used to switch this rule off, and may name lsass.exe without running it.
+    images = _message_fields(message, "image", "newprocessname", "new process name")
+    images += [i.strip() for i in re.findall(r"^sysmon processcreate: ([^|]*)", message)]
     for name in MASQUERADE_SYSTEM_NAMES:
-        if name in message and "system32" not in message:
+        if images:
+            misplaced = any(_basename(i) == name and not SYSTEM_BINARY_FOLDER_RE.match(i) for i in images)
+        else:  # no process field at all: only the text to go by
+            misplaced = name in message and "system32" not in message
+        if misplaced:
             return {
                 "rule_name": "Process Masquerading",
                 "severity": "Critical",
@@ -725,13 +738,9 @@ def rule_suspicious_parent_child(new_log: dict):
     child = next((c for c in SHELL_PROCESSES if c in message), None)
     if not child:
         return None
-    # Capture everything after "parentimage=" up to the next field
-    # delimiter (" | ") rather than the next whitespace character - real
-    # Windows paths often contain spaces themselves (e.g. "C:\Program
-    # Files\..."), so stopping at the first whitespace would cut the
-    # value off before ever reaching the actual filename.
-    parent_field = re.search(r"parentimage[:=]([^|]*)", message)
-    if not parent_field or not any(p in parent_field.group(1) for p in OFFICE_PROCESSES):
+    # Sysmon says ParentImage; native 4688 says "Creator Process Name".
+    parents = _message_fields(message, "parentimage", "parentprocessname", "creator process name")
+    if not any(p in parent for parent in parents for p in OFFICE_PROCESSES):
         return None
     return {
         "rule_name": "Suspicious Parent-Child Process (Office -> Shell)",
