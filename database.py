@@ -900,14 +900,49 @@ def search_logs(source=None, event_type=None, search=None,
     return [dict(r) for r in rows], total
 
 
-def get_logs_since(minutes: int):
+def get_logs_since(minutes: int, event_ids=(), event_types=(), user="", source_ip="", host="",
+                   message_starts=(), limit=None):
+    """Logs of the last minutes, oldest first. The rules run this for almost
+    every new event, so they say what they need and the rest of a flood stays
+    in the database.
+
+    user and source_ip together mean "this account OR this address". They find
+    LAB\\bob and bob@lab for "bob", and ::ffff:192.0.2.1 for 192.0.2.1.
+    limit keeps the newest ones. Use it only where every returned row counts
+    towards the rule's threshold: anywhere else, an attacker could push the
+    rows that matter out with harmless ones."""
+    conditions = ["timestamp >= ?"]
+    params = [(datetime.utcnow() - timedelta(minutes=minutes)).isoformat()]
+    for column, values in (("event_id", event_ids), ("event_type", event_types)):
+        if values:
+            conditions.append(f"{column} IN ({', '.join('?' * len(values))})")
+            params.extend(values)
+    if host:
+        conditions.append("host = ?")
+        params.append(host)
+    if message_starts:
+        conditions.append("(" + " OR ".join(["substr(message, 1, ?) = ?"] * len(message_starts)) + ")")
+        for text in message_starts:
+            params += [len(text), text]
+    same = []
+    if user:
+        same.append("instr('\\' || lower(trim(user)) || '@', ?) > 0")
+        params.append(f"\\{user.lower()}@")
+    if source_ip:
+        same.append("replace(lower(source_ip), '::ffff:', '') = ?")
+        params.append(source_ip.lower().replace("::ffff:", ""))
+    if user and not user.isascii():  # SQLite's lower() only knows ASCII letters
+        params = params[:-len(same)]
+    elif same:
+        conditions.append(f"({' OR '.join(same)})")
+    # By timestamp, because sorting by id makes SQLite walk the whole table.
+    sql = f"SELECT * FROM logs WHERE {' AND '.join(conditions)} ORDER BY timestamp DESC, id DESC"
+    if limit:
+        sql += f" LIMIT {int(limit)}"
     conn = get_connection()
-    since = (datetime.utcnow() - timedelta(minutes=minutes)).isoformat()
-    # "+id" keeps SQLite on the timestamp index. With a plain "ORDER BY id" it
-    # walks the whole table in id order to save itself the sort.
-    rows = conn.execute("SELECT * FROM logs WHERE timestamp >= ? ORDER BY +id ASC", (since,)).fetchall()
+    rows = conn.execute(sql, params).fetchall()
     conn.close()
-    return [dict(r) for r in rows]
+    return [dict(r) for r in reversed(rows)]
 
 
 def get_user_logon_history(user: str, event_id: int, before_log_id: int, limit: int = 200):

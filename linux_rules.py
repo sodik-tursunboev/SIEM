@@ -43,6 +43,7 @@ SSHD_INVALID_USER_RE = re.compile(rf"Invalid user (?P<user>.*) from {_SSHD_PEER}
 # OpenSSH 9.8 and later log from the per-connection process "sshd-session".
 SSHD_TAGS = ("sshd", "sshd-session")
 # rsyslog folds identical lines into "message repeated 4 times: [ ... ]".
+SSHD_FAILURE_STARTS = ("Failed ", "Invalid user ", "message repeated ")
 SSHD_FAILURE_RE = re.compile(
     r"(?:message repeated (?P<times>\d+) times: \[ ?)?"
     r"(?:(?P<failed>Failed (?:password|keyboard-interactive\S*) for )|Invalid user )"
@@ -108,7 +109,13 @@ def rule_ssh_brute_force(new_log: dict):
     if not _ssh_failure(new_log):
         return None
 
-    recent = [(l, _ssh_failure(l)) for l in db.get_logs_since(minutes=5)]
+    if not new_log["user"] and not new_log["source_ip"]:
+        return None
+    # Only lines that start like a failure: a limit is safe for those alone,
+    # "Connection closed" lines would push them out.
+    recent = [(l, _ssh_failure(l)) for l in db.get_logs_since(
+        5, event_types=[f"Syslog:{tag}" for tag in SSHD_TAGS], user=new_log["user"],
+        source_ip=new_log["source_ip"], message_starts=SSHD_FAILURE_STARTS, limit=2000)]
 
     def attempts(field):
         # An unknown user gives an "Invalid user" line AND a "Failed password"

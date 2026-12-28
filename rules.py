@@ -51,11 +51,20 @@ def _now():
     return datetime.utcnow().isoformat()
 
 
+# Newest matching events a counting rule looks at. Far above every threshold,
+# and it keeps the cost of one more event in a flood constant.
+FLOOD_LIMIT = 1000
+
+
+def _count(items) -> str:
+    return f"{len(items)}{' or more' if len(items) >= FLOOD_LIMIT else ''}"
+
+
 def _user_key(user) -> str:
     """Windows treats Bob, BOB and LAB\\bob as one account and logs a failed
     logon with the name exactly as it was typed, so compare a common form.
     Empty when there is no real name: such events are not "the same user"."""
-    name = str(user or "").rsplit("\\", 1)[-1].split("@", 1)[0].strip().casefold()
+    name = str(user or "").rsplit("\\", 1)[-1].split("@", 1)[0].strip().lower()
     return "" if name in ("-", "unknown") else name
 
 
@@ -93,8 +102,10 @@ def rule_brute_force(new_log: dict):
     if new_log["event_id"] != EVENT_FAILED_LOGON:
         return None
 
-    recent = db.get_logs_since(minutes=5)
     user, ip = _user_key(new_log["user"]), _ip_key(new_log["source_ip"])
+    if not user and not ip:
+        return None
+    recent = db.get_logs_since(5, event_ids=[EVENT_FAILED_LOGON], user=user, source_ip=ip, limit=FLOOD_LIMIT)
     same_user = []
     if user:
         same_user = [
@@ -120,7 +131,7 @@ def rule_brute_force(new_log: dict):
             **base,
             "rule_name": "Brute Force - Repeated Failed Logons (User)",
             "severity": "High",
-            "description": f"{len(same_user)} failed logon attempts for user "
+            "description": f"{_count(same_user)} failed logon attempts for user "
                             f"'{new_log['user']}' within 5 minutes.",
         }
     if len(same_ip) >= 5:
@@ -128,7 +139,7 @@ def rule_brute_force(new_log: dict):
             **base,
             "rule_name": "Brute Force - Repeated Failed Logons (Source IP)",
             "severity": "High",
-            "description": f"{len(same_ip)} failed logon attempts from IP "
+            "description": f"{_count(same_ip)} failed logon attempts from IP "
                             f"'{new_log['source_ip']}' within 5 minutes.",
         }
     return None
@@ -174,7 +185,7 @@ def rule_new_admin_account(new_log: dict):
         user, group = _group_change(new_log)
         if group.lower() == "users":
             return None  # Windows puts every new account in the ordinary Users group
-        created = [l for l in db.get_logs_since(minutes=10) if l["event_id"] == EVENT_NEW_USER_CREATED]
+        created = db.get_logs_since(10, event_ids=[EVENT_NEW_USER_CREATED])
         if not _user_key(user):
             user = next((l["user"] for l in reversed(created) if l["host"] == new_log["host"]), user)
         was_just_created = _user_key(user) in {_user_key(l["user"]) for l in created} - {""}
@@ -350,7 +361,10 @@ def rule_password_spray(new_log: dict):
     if new_log["event_id"] != EVENT_FAILED_LOGON or not new_log["source_ip"]:
         return None
 
-    recent = db.get_logs_since(minutes=10)
+    # The newest per address: whoever sends more than this many attempts to
+    # hide the variety of names is reported by rule_brute_force.
+    recent = db.get_logs_since(10, event_ids=[EVENT_FAILED_LOGON], source_ip=_ip_key(new_log["source_ip"]),
+                               limit=FLOOD_LIMIT)
     same_ip_attempts = [
         l for l in recent
         if l["event_id"] == EVENT_FAILED_LOGON and _ip_key(l["source_ip"]) == _ip_key(new_log["source_ip"])
@@ -446,12 +460,13 @@ def rule_siem_login_brute_force(new_log: dict):
     if new_log["event_id"] != EVENT_SIEM_LOGIN_FAILED:
         return None
 
-    recent = db.get_logs_since(minutes=15)
-
     def is_failed_siem_login(l):
         return l["event_id"] == EVENT_SIEM_LOGIN_FAILED
 
     user, ip = _user_key(new_log["user"]), _ip_key(new_log["source_ip"])
+    if not user and not ip:
+        return None
+    recent = db.get_logs_since(15, event_ids=[EVENT_SIEM_LOGIN_FAILED], user=user, source_ip=ip, limit=FLOOD_LIMIT)
     same_user = [l for l in recent if is_failed_siem_login(l) and user and _user_key(l["user"]) == user]
     same_ip = [l for l in recent if is_failed_siem_login(l) and ip and _ip_key(l["source_ip"]) == ip]
 
@@ -462,12 +477,12 @@ def rule_siem_login_brute_force(new_log: dict):
     if len(same_user) >= 5:
         return {**base,
                 "rule_name": "SIEM Login Brute Force (Account)", "severity": "Critical",
-                "description": f"{len(same_user)} failed login attempts against this SIEM's own web "
+                "description": f"{_count(same_user)} failed login attempts against this SIEM's own web "
                                 f"login for account '{new_log['user']}' within 15 minutes."}
     if len(same_ip) >= 5:
         return {**base,
                 "rule_name": "SIEM Login Brute Force (Source IP)", "severity": "Critical",
-                "description": f"{len(same_ip)} failed login attempts against this SIEM's own web "
+                "description": f"{_count(same_ip)} failed login attempts against this SIEM's own web "
                                 f"login from IP '{new_log['source_ip']}' within 15 minutes."}
     return None
 
@@ -491,14 +506,16 @@ def rule_kerberoasting(new_log: dict):
     if not WEAK_TICKET_RE.search(new_log.get("message") or ""):
         return None  # AES-encrypted tickets (0x11/0x12) are the modern default and not roastable
 
-    recent = db.get_logs_since(minutes=10)
-
     def is_weak_tgs_request(l):
         return (l["event_id"] == EVENT_KERBEROS_TGS_REQUEST
                 and WEAK_TICKET_RE.search(l.get("message") or ""))
 
     user = _user_key(new_log["user"])
-    same_user = [l for l in recent if is_weak_tgs_request(l) and user and _user_key(l["user"]) == user]
+    if not user:
+        return None
+    # No limit: requests with modern encryption would push the weak ones out.
+    recent = db.get_logs_since(10, event_ids=[EVENT_KERBEROS_TGS_REQUEST], user=user)
+    same_user = [l for l in recent if is_weak_tgs_request(l) and _user_key(l["user"]) == user]
 
     if len(same_user) >= 3:
         return {
@@ -522,6 +539,23 @@ DISCOVERY_COMMANDS = [
 ]
 
 
+_discovery_cache = {}  # hash of an event text -> discovery command in it, or None
+
+
+def _discovery_command(log: dict):
+    """Remembered, because the burst rule asks again about every process of the
+    last minutes, and an 8 KB command line takes about half a millisecond."""
+    key = hash(log.get("message"))
+    found = _discovery_cache.get(key, "?")
+    if found == "?":
+        views = _command_views(log)
+        found = next((c for c in DISCOVERY_COMMANDS if _matches_command(views, c)), None)
+        if len(_discovery_cache) >= 50_000:
+            _discovery_cache.clear()
+        _discovery_cache[key] = found
+    return found
+
+
 def rule_discovery_burst(new_log: dict):
     """Individual discovery commands (whoami, systeminfo, etc.) are far
     too common in legitimate admin work to alert on one at a time - real
@@ -533,18 +567,13 @@ def rule_discovery_burst(new_log: dict):
     if new_log["event_id"] != EVENT_PROCESS_CREATED:
         return None
 
-    def discovery_command(l):
-        views = _command_views(l)
-        return next((c for c in DISCOVERY_COMMANDS if _matches_command(views, c)), None)
-
-    if not discovery_command(new_log):
+    user = _user_key(new_log["user"])
+    if not user or not _discovery_command(new_log):
         return None
 
-    recent = db.get_logs_since(minutes=5)
-    user = _user_key(new_log["user"])
-    same_user = [l for l in recent if l["event_id"] == EVENT_PROCESS_CREATED
-                 and user and _user_key(l["user"]) == user]
-    distinct_commands = {discovery_command(l) for l in same_user} - {None}
+    # No limit: harmless processes would push the discovery commands out.
+    recent = db.get_logs_since(5, event_ids=[EVENT_PROCESS_CREATED], user=user)
+    distinct_commands = {_discovery_command(l) for l in recent if _user_key(l["user"]) == user} - {None}
 
     if len(distinct_commands) >= 4:
         return {
@@ -963,14 +992,16 @@ def rule_dns_tunneling(new_log: dict):
     query_names = _message_fields(message, "queryname") + re.findall(r" queried (\S+)", message)
     longest_label = max((len(part) for name in query_names for part in name.split(".")), default=0)
 
-    recent = db.get_logs_since(minutes=5)
-    same_host_queries = [l for l in recent if _is_sysmon(l, "DnsQuery") and l["host"] == new_log["host"]]
+    same_host_queries = [
+        l for l in db.get_logs_since(5, event_types=["Sysmon_DnsQuery", "SysmonDnsQuery"], host=new_log["host"],
+                                     limit=FLOOD_LIMIT)
+        if l["host"] == new_log["host"]]
 
     if len(same_host_queries) >= 30:
         return {
             "rule_name": "DNS Tunneling - High Query Volume",
             "severity": "High",
-            "description": f"{len(same_host_queries)} DNS queries from '{new_log['host']}' within 5 "
+            "description": f"{_count(same_host_queries)} DNS queries from '{new_log['host']}' within 5 "
                             f"minutes - volume consistent with DNS tunneling rather than normal browsing.",
             "related_user": new_log["user"],
             "related_ip": new_log["source_ip"],
