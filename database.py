@@ -1296,7 +1296,9 @@ def create_bas_test_run(technique_id: str, technique_name: str, atomic_test_name
 def end_bas_test_run(run_id: int):
     conn = get_connection()
     conn.execute(
-        "UPDATE bas_test_runs SET ended_at = ?, status = 'Pending' WHERE id = ?",
+        # Only a running test can end. A repeated call would move ended_at and
+        # reopen a finished verdict, so a Missed test could turn into Detected.
+        "UPDATE bas_test_runs SET ended_at = ?, status = 'Pending' WHERE id = ? AND status = 'Running'",
         (datetime.utcnow().isoformat(), run_id)
     )
     conn.commit()

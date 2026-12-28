@@ -50,5 +50,20 @@ class SearchTests(TempDatabase):
         db.search_logs(query=" OR ".join(["host:*a*"] * query_lang.MAX_CONDITIONS))
 
 
+class BasRunTests(TempDatabase):
+    def test_a_finished_run_cannot_be_ended_again(self):
+        run = db.create_bas_test_run("T1490", "", "test", "", "PC1")
+        db.end_bas_test_run(run)
+        conn = db.get_connection()
+        conn.execute("UPDATE bas_test_runs SET status = 'Missed'")
+        conn.commit()
+        conn.close()
+        log = self.add_log()
+        db.insert_alert({"timestamp": db.datetime.utcnow().isoformat(), "rule_name": "r", "severity": "High",
+                         "description": "", "related_user": "", "related_ip": "", "log_id": log, "mitre_id": "T1490"})
+        db.end_bas_test_run(run)
+        self.assertEqual(db.score_bas_test_run(run)["status"], "Missed")
+
+
 if __name__ == "__main__":
     unittest.main()
