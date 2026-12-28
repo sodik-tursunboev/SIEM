@@ -29,12 +29,12 @@
       <label>Username</label>
       <input type="text" name="username" required>
       <label>Password</label>
-      <input type="password" name="password" required>
+      <input type="password" name="password" minlength="8" required>
       <label>Role</label>
       <select name="role">
-        <option>Viewer</option>
+        <option selected>Viewer</option>
         <option>Analyst</option>
-        <option selected>Admin</option>
+        <option>Admin</option>
       </select>
       <button class="btn btn-primary" type="submit">Create user</button>
     </form>
@@ -52,8 +52,8 @@
           <td>{{ u.created_at[:19] }}</td>
           <td>
             <div style="display:flex; gap:6px; align-items:center;">
-              <form method="POST" action="{{ url_for('api_reset_user_password', user_id=u.id) }}" class="stack-form" style="display:flex; gap:6px; margin:0;" onsubmit="return this.new_password.value.length >= 4;">
-                <input type="password" name="new_password" placeholder="New password" minlength="4" style="width:130px;" required>
+              <form method="POST" action="{{ url_for('api_reset_user_password', user_id=u.id) }}" class="stack-form" style="display:flex; gap:6px; margin:0;" onsubmit="return this.new_password.value.length >= 8;">
+                <input type="password" name="new_password" placeholder="New password" minlength="8" style="width:130px;" required>
                 <button class="btn" type="submit" title="Set a new password for this user">Reset PW</button>
               </form>
               <form method="POST" action="{{ url_for('api_delete_user', user_id=u.id) }}" style="display:inline; margin:0;" data-username="{{ u.username }}" onsubmit="return confirmDeleteUser(this);">

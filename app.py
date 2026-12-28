@@ -11,8 +11,8 @@ auto-generates daily/weekly reports, starts the syslog listener, and
 
 Run: python app.py
 Then open: http://127.0.0.1:5000
-First login: username "admin", password "admin123" - CHANGE IT immediately
-via User Management (top nav, Admin role only).
+First login: username "admin" with the password printed at the first start
+(also saved in the data folder until you change it under My Account).
 """
 
 import os
@@ -79,14 +79,18 @@ if not PUBLIC_DEMO:
 
 # Persist the session-signing secret across restarts (in a gitignored-style
 # local file) so people don't get logged out every time the app restarts.
+# Whoever can read it can sign themselves in as anyone, so it is written for
+# this user only - again on every start, for a file an older version left
+# readable. A key cut short by a full disk or a crash is replaced.
 _SECRET_PATH = paths.data_path("instance_secret.key")
+_secret = ""
 if os.path.exists(_SECRET_PATH):
-    app.secret_key = open(_SECRET_PATH, "r").read().strip()
-else:
-    key = secrets.token_hex(32)
-    with open(_SECRET_PATH, "w") as f:
-        f.write(key)
-    app.secret_key = key
+    with open(_SECRET_PATH, "r") as f:
+        _secret = f.read().strip()
+if len(_secret) < 32:
+    _secret = secrets.token_hex(32)
+paths.write_private(_SECRET_PATH, _secret)
+app.secret_key = _secret
 
 
 # ---------------------------------------------------------------------
@@ -138,6 +142,10 @@ def _security_headers(resp):
 # Auth
 # ---------------------------------------------------------------------
 
+def _login_page():
+    return render_template("login.html", initial_password=auth.initial_password_pending())
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
@@ -161,7 +169,7 @@ def login():
                         f"Consistent with password spraying.",
             )
             flash("Too many failed attempts from this address. Try again in a few minutes.", "error")
-            return render_template("login.html")
+            return _login_page()
 
         # Locked out - reject before even checking the password. Still
         # record the attempt and feed it into the SIEM's own detection
@@ -177,7 +185,7 @@ def login():
                         f"locked after repeated recent failures.",
             )
             flash(f"Too many failed attempts for '{username}'. Try again in a few minutes.", "error")
-            return render_template("login.html")
+            return _login_page()
 
         user = auth.verify_login(username, password)
         if user:
@@ -198,7 +206,7 @@ def login():
                 message=f"Failed login attempt for '{username}' against the SIEM's own web login.",
             )
         flash("Invalid username or password.", "error")
-    return render_template("login.html")
+    return _login_page()
 
 
 @app.route("/logout")
@@ -280,6 +288,10 @@ def api_create_user():
     if not username or not password:
         flash("Username and password are required.", "error")
         return redirect(url_for("users_page"))
+    problem = auth.password_problem(password)
+    if problem:
+        flash(problem, "error")
+        return redirect(url_for("users_page"))
     if db.get_user_by_username(username):
         flash(f"User '{username}' already exists.", "error")
         return redirect(url_for("users_page"))
@@ -302,14 +314,14 @@ def api_delete_user(user_id):
 @app.route("/users/<int:user_id>/reset-password", methods=["POST"])
 @auth.role_required("Admin")
 def api_reset_user_password(user_id):
-    """Admin can set a new password for ANY user, including their own -
-    this is the actual way to change the default admin/admin123 login,
-    since an admin can't delete their own account to recreate it."""
+    """Admin can set a new password for ANY user, including their own."""
     new_password = request.form.get("new_password", "")
-    if len(new_password) < 4:
-        flash("Password must be at least 4 characters.", "error")
+    user = db.get_user_by_id(user_id)
+    problem = auth.password_problem(new_password) if user else "That user no longer exists."
+    if problem:
+        flash(problem, "error")
         return redirect(url_for("users_page"))
-    db.update_user_password(user_id, generate_password_hash(new_password))
+    auth.set_password(user, new_password)
     if user_id == session["user_id"]:
         auth.start_session(db.get_user_by_id(user_id))   # everyone else holding it is signed out
     flash("Password updated.", "ok")
@@ -327,14 +339,19 @@ def account_page():
         confirm_password = request.form.get("confirm_password", "")
 
         user = db.get_user_by_id(session["user_id"])
-        if not auth.verify_login(user["username"], current_password):
+        problem = auth.password_problem(new_password)
+        if PUBLIC_DEMO and user["username"] == "demo":
+            # Every visitor signs in with it: one of them must not be able
+            # to lock out the others.
+            flash("The shared demo password can't be changed.", "error")
+        elif not auth.verify_login(user["username"], current_password):
             flash("Current password is incorrect.", "error")
-        elif len(new_password) < 4:
-            flash("New password must be at least 4 characters.", "error")
+        elif problem:
+            flash(problem, "error")
         elif new_password != confirm_password:
             flash("New password and confirmation don't match.", "error")
         else:
-            db.update_user_password(user["id"], generate_password_hash(new_password))
+            auth.set_password(user, new_password)
             auth.start_session(db.get_user_by_id(user["id"]))   # signs out every other session
             flash("Password changed successfully.", "ok")
     return render_template("account.html")
