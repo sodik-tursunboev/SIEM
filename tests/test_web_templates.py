@@ -59,6 +59,10 @@ class Policy(WebTestCase):
                     self.assertTrue(registered, "no onEvent() for it")
                     self.assertRegex(text, rf"\b{action}\b\s*[,:}}]")
 
+    def test_no_page_contacts_another_server(self):
+        for name, text in sources():
+            self.assertEqual(re.findall(r'(?:src|href)="(?:https?:)?//[^"]*', text), [], name)
+
     def test_values_in_data_attributes_are_escaped(self):
         for name, text in sources():
             for value in re.findall(r'data-[\w-]+="\$\{(.*?)\}"', text):
