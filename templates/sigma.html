@@ -78,7 +78,7 @@ async function loadSigmaRules(){
       <td><code>${escapeHtml(r.condition)}</code></td>
       <td>${(r.tags||[]).map(t => `<span class="mitre-tag">${escapeHtml(t)}</span>`).join(' ')}</td>
       <td style="color:var(--text-dim); font-size:11px;">${escapeHtml(r.file)}</td>
-      <td>${r.file.startsWith('custom_') ? `<button class="btn btn-danger" onclick="deleteSigmaRule('${r.file}')">Delete</button>` : ''}</td>
+      <td>${r.file.startsWith('custom_') ? `<button class="btn btn-danger" onclick="deleteSigmaRule('${escapeJsAttr(r.file)}')">Delete</button>` : ''}</td>
     </tr>`;
   }
   html += '</tbody></table>';

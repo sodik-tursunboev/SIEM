@@ -175,11 +175,10 @@ async function loadSavedQueries(){
   const canEdit = {{ 'true' if current_role in ('Analyst', 'Admin') else 'false' }};
 
   container.innerHTML = queries.map(q => {
-    const escaped = q.query_text.replace(/'/g, "\\'").replace(/"/g, '&quot;');
     const delBtn = (canEdit && !q.is_builtin)
       ? `<span class="chip-del" onclick="event.stopPropagation(); deleteSavedQuery(${q.id});" title="Delete">&times;</span>`
       : '';
-    return `<span class="query-chip" onclick="runSavedQuery('${escaped}')" title="${escapeHtml(q.query_text)}">${escapeHtml(q.name)}${delBtn}</span>`;
+    return `<span class="query-chip" onclick="runSavedQuery('${escapeJsAttr(q.query_text)}')" title="${escapeHtml(q.query_text)}">${escapeHtml(q.name)}${delBtn}</span>`;
   }).join('');
 }
 

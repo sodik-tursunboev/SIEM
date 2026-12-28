@@ -89,7 +89,9 @@
 <footer>Mini SIEM · {{ case_number }}</footer>
 
 <script>
-const CASE_NUMBER = "{{ case_number }}";
+// From the address bar: without the encoding "..\\..\\users" would send a note
+// to another route of this app.
+const CASE_API = '/api/cases/' + encodeURIComponent({{ case_number|tojson }});
 const CAN_EDIT = {{ 'true' if current_role in ('Analyst', 'Admin') else 'false' }};
 let CURRENT_CASE = null;
 
@@ -117,7 +119,7 @@ async function loadAssignableUsers(currentAssigned){
 }
 
 async function updateField(field, value){
-  const r = await fetch(`/api/cases/${CASE_NUMBER}/update`, {
+  const r = await fetch(CASE_API + '/update', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({[field]: value}),
   });
@@ -136,7 +138,7 @@ async function saveResolution(){
 async function addNote(){
   const text = document.getElementById('note-text').value.trim();
   if (!text) return;
-  const r = await fetch(`/api/cases/${CASE_NUMBER}/notes`, {
+  const r = await fetch(CASE_API + '/notes', {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({note_text: text}),
   });
   if (r.ok){ document.getElementById('note-text').value = ''; await loadCase(); }
@@ -147,7 +149,7 @@ async function addEvidence(){
   const reference_id = document.getElementById('ev-reference').value.trim();
   const description = document.getElementById('ev-description').value.trim();
   if (!description){ alert('Description is required.'); return; }
-  const r = await fetch(`/api/cases/${CASE_NUMBER}/evidence`, {
+  const r = await fetch(CASE_API + '/evidence', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({evidence_type, reference_id: reference_id || null, description}),
   });
@@ -192,7 +194,7 @@ function renderHeader(c){
 }
 
 async function loadCase(){
-  const r = await fetch(`/api/cases/${CASE_NUMBER}`);
+  const r = await fetch(CASE_API);
   if (!r.ok){
     document.getElementById('case-header').innerHTML = '<div class="empty">Case not found.</div>';
     return;

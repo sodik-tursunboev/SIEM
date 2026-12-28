@@ -94,7 +94,7 @@ async function loadRules(){
       <td>${rule.hit_count}</td>
       <td>
         <label class="toggle ${toggleDisabledClass}">
-          <input type="checkbox" ${rule.enabled ? 'checked' : ''} onchange="toggleRule('${rule.rule_key}', this)">
+          <input type="checkbox" ${rule.enabled ? 'checked' : ''} onchange="toggleRule('${escapeJsAttr(rule.rule_key)}', this)">
           <span class="slider"></span>
         </label>
       </td>

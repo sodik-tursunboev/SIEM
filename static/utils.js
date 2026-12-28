@@ -36,11 +36,13 @@ function escapeHtml(value){
  * needs the single quote backslash-escaped (survives HTML decoding as a
  * literal two-character sequence, correctly escaping the JS string), and
  * the double quote HTML-entity-escaped (needed since the outer attribute
- * itself is double-quoted).
+ * itself is double-quoted). The & goes before the other entities: a value
+ * that already CONTAINS &#39; is decoded into that same quote.
  */
 function escapeJsAttr(value){
   if (value === null || value === undefined) return '';
-  return String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n').replace(/\r/g, '\\r')
+    .replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 /** Shared timestamp formatter - identical logic was duplicated on every
