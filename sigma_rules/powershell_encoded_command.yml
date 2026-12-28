@@ -8,10 +8,14 @@ description: >
 logsource:
   category: process_creation
 detection:
-  selection:
+  selection_powershell:
     EventID: 4688
-    CommandLine: '*-enc*'
-  condition: selection
+    CommandLine|contains:
+      - 'powershell'
+      - 'pwsh'
+  selection_encoded:
+    CommandLine|contains: '-enc'
+  condition: selection_powershell and selection_encoded
 level: high
 tags:
   - attack.execution

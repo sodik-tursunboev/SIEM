@@ -1072,7 +1072,7 @@ RULES = [
     rule_service_installed,
     anomaly.rule_unusual_login_hour,
     anomaly.rule_new_source_ip,
-] + linux_rules.RULES + [sigma_rules.evaluate_sigma]
+] + linux_rules.RULES + [sigma_rules.evaluate_all]
 
 
 # Metadata catalog for the Rule Management page (name, typical severity,
@@ -1146,8 +1146,10 @@ def evaluate(new_log: dict):
         try:
             if rule_key in RULE_CATALOG and not db.is_rule_enabled(rule_key):
                 continue
-            result = rule(new_log)
-            if result:
+            results = rule(new_log) or []
+            if isinstance(results, dict):
+                results = [results]  # built-in rules give one alert, Sigma one per matching rule
+            for result in results:
                 result["timestamp"] = _now()
                 result["log_id"] = new_log["id"]
                 result["id"] = db.insert_alert(result)
@@ -1155,15 +1157,14 @@ def evaluate(new_log: dict):
         except Exception as e:
             print(f"[RULES] {rule_key} failed on log {new_log.get('id')}: {e}")
             continue
-        if not result:
-            continue
-        follow_ups = [(soar.check_playbooks, (result,)), (correlation.check_correlation, (result,)),
-                      (notifier.notify_if_needed, (result,))]
-        if rule_key in RULE_CATALOG:
-            follow_ups.insert(0, (db.record_rule_hit, (rule_key, result["timestamp"])))
-        for step, args in follow_ups:
-            try:
-                step(*args)
-            except Exception as e:
-                print(f"[RULES] {getattr(step, '__name__', step)} failed for alert {result['id']}: {e}")
+        for result in results:
+            follow_ups = [(soar.check_playbooks, (result,)), (correlation.check_correlation, (result,)),
+                          (notifier.notify_if_needed, (result,))]
+            if rule_key in RULE_CATALOG:
+                follow_ups.insert(0, (db.record_rule_hit, (rule_key, result["timestamp"])))
+            for step, args in follow_ups:
+                try:
+                    step(*args)
+                except Exception as e:
+                    print(f"[RULES] {getattr(step, '__name__', step)} failed for alert {result['id']}: {e}")
     return triggered
