@@ -745,10 +745,12 @@ if __name__ == "__main__":
     syslog_listener.start_syslog_listener_thread()
 
     print(f"Mini SIEM running in '{mode}' mode.")
-    print("Dashboard: http://127.0.0.1:5000")
-    print("On-demand reports: http://127.0.0.1:5000/api/report/daily  or  /weekly")
+    port = int(os.environ.get("SIEM_PORT", "5000"))
+    print(f"Dashboard: http://127.0.0.1:{port}")
+    print(f"On-demand reports: http://127.0.0.1:{port}/api/report/daily  or  /weekly")
     # host="0.0.0.0" is required for VMs/other machines to reach this at
     # all - the default (127.0.0.1) only accepts connections from this
     # same machine, which silently blocks every forwarder and remote
-    # dashboard access regardless of firewall rules.
-    app.run(debug=False, host="0.0.0.0", port=5000)
+    # dashboard access regardless of firewall rules. SIEM_HOST=127.0.0.1
+    # keeps it to this machine, as in launcher.py.
+    app.run(debug=False, host=os.environ.get("SIEM_HOST", "0.0.0.0"), port=port)

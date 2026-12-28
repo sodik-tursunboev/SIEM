@@ -159,6 +159,21 @@ class StoredSecrets(unittest.TestCase):
             # The last entry is the proxy's own; the first is whatever the client sent.
             self.assertEqual(self.run_app(data, code, SIEM_TRUSTED_PROXY="1"), "203.0.113.7")
 
+    def test_the_documented_address_setting_works_from_source_too(self):
+        code = ("import flask, runpy, threading\n"
+                "threading.Thread.start = lambda self: None\n"
+                "flask.Flask.run = lambda self, host, port, debug: print(f'KEY={host} {port} {debug}')\n"
+                "runpy.run_path('app.py', run_name='__main__')")
+        with tempfile.TemporaryDirectory() as data:
+            self.assertEqual(self.run_app(data, code, SIEM_HOST="127.0.0.1", SIEM_PORT="5001"), "127.0.0.1 5001 False")
+
+    def test_the_build_script_asks_for_the_patched_packager(self):
+        """Unquoted, cmd.exe reads ">" as "write the output to a file"."""
+        with open(os.path.join(ROOT, "build.bat")) as f:
+            for line in f:
+                if not line.startswith(("REM", "echo")):
+                    self.assertNotIn(">", "".join(line.split('"')[::2]), line)
+
     def test_a_cut_short_session_key_is_replaced(self):
         for left in ("", "ab12"):
             with self.subTest(left=left), tempfile.TemporaryDirectory() as data:
