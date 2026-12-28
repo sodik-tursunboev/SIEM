@@ -472,7 +472,7 @@ def get_case_by_id(case_id: int):
 def update_case(case_id: int, fields: dict):
     """fields can include: status, priority, assigned_to, resolution.
     updated_at is always bumped; resolved_at is set automatically the
-    first time status moves to Resolved or Closed."""
+    first time status moves to Resolved or Closed, and cleared on reopening."""
     fields = dict(fields)
     fields["updated_at"] = datetime.utcnow().isoformat()
 
@@ -480,6 +480,8 @@ def update_case(case_id: int, fields: dict):
         current = get_case_by_id(case_id)
         if current and not current.get("resolved_at"):
             fields["resolved_at"] = datetime.utcnow().isoformat()
+    elif "status" in fields:
+        fields["resolved_at"] = None
 
     conn = get_connection()
     set_clause = ", ".join(f"{k} = ?" for k in fields)
@@ -507,6 +509,15 @@ def list_case_notes(case_id: int):
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def get_case_reference(evidence_type: str, reference_id: int):
+    """The alert or log a piece of evidence points to, or None."""
+    table = "alerts" if evidence_type == "alert" else "logs"
+    conn = get_connection()
+    row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (reference_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
 
 
 def add_case_evidence(case_id: int, evidence_type: str, reference_id, description: str, added_by: str):
@@ -1012,6 +1023,14 @@ def get_alerts_between(start_iso: str, end_iso: str):
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def count_logs_between(start_iso: str, end_iso: str) -> int:
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT COUNT(*) c FROM logs WHERE timestamp >= ? AND timestamp < ?", (start_iso, end_iso)).fetchone()
+    conn.close()
+    return row["c"]
 
 
 def get_logs_between(start_iso: str, end_iso: str):

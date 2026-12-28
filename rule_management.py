@@ -15,7 +15,9 @@ management page (Sigma Rules), since they're user-added/removed files
 rather than a fixed catalog.
 """
 
-from flask import Blueprint, jsonify, render_template
+from datetime import datetime
+
+from flask import Blueprint, jsonify, render_template, request, session
 
 import database as db
 import auth
@@ -44,4 +46,11 @@ def api_toggle_rule(rule_key):
         return jsonify({"error": f"Unknown rule: {rule_key}"}), 404
     new_state = not bool(match["enabled"])
     db.set_rule_enabled(rule_key, new_state)
+    # A rule that is off means attacks nobody sees, so say who did it.
+    db.insert_log({
+        "timestamp": datetime.utcnow().isoformat(), "source": "SIEM", "event_id": 0,
+        "event_type": "SIEM_DetectionChanged", "user": session.get("username", "unknown"),
+        "source_ip": request.remote_addr or "", "host": "mini-siem",
+        "message": f"Detection rule {rule_key} switched {'ON' if new_state else 'OFF'}",
+    })
     return jsonify({"ok": True, "rule_key": rule_key, "enabled": new_state})

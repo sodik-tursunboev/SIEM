@@ -30,6 +30,19 @@ VALID_PRIORITIES = ("Low", "Medium", "High", "Critical")
 VALID_EVIDENCE_TYPES = ("alert", "log", "note")
 
 
+def _text_fields(*names):
+    """The JSON object of this request, or None if it isn't one or a field that
+    must be text is something else."""
+    data = request.get_json(silent=True)
+    data = {} if data is None else data
+    if isinstance(data, dict) and all(isinstance(data.get(n), (str, type(None))) for n in names):
+        return data
+    return None
+
+
+BAD_FIELDS = "Expected a JSON object whose fields are text."
+
+
 @bp.route("/cases")
 @auth.login_required
 def cases_page():
@@ -56,7 +69,9 @@ def api_list_cases():
 @bp.route("/api/cases", methods=["POST"])
 @auth.role_required("Analyst")
 def api_create_case():
-    data = request.get_json(silent=True) or {}
+    data = _text_fields("title", "description", "priority", "assigned_to")
+    if data is None:
+        return jsonify({"error": BAD_FIELDS}), 400
     title = (data.get("title") or "").strip()
     if not title:
         return jsonify({"error": "Title is required."}), 400
@@ -94,7 +109,9 @@ def api_update_case(case_number):
     if not case:
         return jsonify({"error": "Case not found."}), 404
 
-    data = request.get_json(silent=True) or {}
+    data = _text_fields("status", "priority", "assigned_to", "resolution")
+    if data is None:
+        return jsonify({"error": BAD_FIELDS}), 400
     fields = {}
 
     if "status" in data:
@@ -114,6 +131,11 @@ def api_update_case(case_number):
         return jsonify({"error": "No valid fields to update."}), 400
 
     db.update_case(case["id"], fields)
+    # Who closed a case, and with which verdict, must be visible afterwards.
+    changes = [f"{name.replace('_', ' ').capitalize()}: {case[name] or '-'} -> {value or '-'}."
+               for name, value in fields.items() if (value or None) != (case[name] or None)]
+    if changes:
+        db.add_case_note(case["id"], " ".join(changes), session.get("username", "unknown"))
     return jsonify({"ok": True})
 
 
@@ -123,7 +145,10 @@ def api_add_note(case_number):
     case = db.get_case(case_number)
     if not case:
         return jsonify({"error": "Case not found."}), 404
-    note_text = ((request.get_json(silent=True) or {}).get("note_text") or "").strip()
+    data = _text_fields("note_text")
+    if data is None:
+        return jsonify({"error": BAD_FIELDS}), 400
+    note_text = (data.get("note_text") or "").strip()
     if not note_text:
         return jsonify({"error": "Note text is required."}), 400
     db.add_case_note(case["id"], note_text, session.get("username", "unknown"))
@@ -137,7 +162,9 @@ def api_add_evidence(case_number):
     if not case:
         return jsonify({"error": "Case not found."}), 404
 
-    data = request.get_json(silent=True) or {}
+    data = _text_fields("evidence_type", "description")
+    if data is None:
+        return jsonify({"error": BAD_FIELDS}), 400
     evidence_type = data.get("evidence_type") or "note"
     if evidence_type not in VALID_EVIDENCE_TYPES:
         return jsonify({"error": f"evidence_type must be one of: {', '.join(VALID_EVIDENCE_TYPES)}"}), 400
@@ -146,18 +173,23 @@ def api_add_evidence(case_number):
         return jsonify({"error": "Evidence description is required."}), 400
 
     reference_id = data.get("reference_id") or None
-    # If attaching an existing alert as evidence, pull its details into the
-    # description automatically so the case is self-contained and readable
-    # without needing to cross-reference the alerts table separately.
-    if evidence_type == "alert" and reference_id:
-        alerts, _ = db.search_alerts(limit=1000)
-        alert = next((a for a in alerts if a["id"] == int(reference_id)), None)
-        if alert:
-            description = (
-                f"{description} — Alert #{alert['id']}: {alert['rule_name']} "
-                f"({alert['severity']}, {alert['timestamp']}, user={alert['related_user'] or '-'}, "
-                f"ip={alert['related_ip'] or '-'})"
-            )
+    # If attaching an existing alert or log as evidence, pull its details into
+    # the description automatically so the case is self-contained and readable
+    # without needing to cross-reference the other tables separately.
+    if evidence_type in ("alert", "log") and reference_id:
+        number = str(reference_id)
+        found = db.get_case_reference(evidence_type, int(number)) if number.isdigit() and len(number) < 19 else None
+        if not found:
+            return jsonify({"error": f"There is no {evidence_type} with the number {number[:40]}."}), 400
+        reference_id = found["id"]
+        details = f"user={found.get('related_user') or found.get('user') or '-'}, " \
+                  f"ip={found.get('related_ip') or found.get('source_ip') or '-'}"
+        if evidence_type == "alert":
+            description += (f" — Alert #{found['id']}: {found['rule_name']} "
+                            f"({found['severity']}, {found['timestamp']}, {details})")
+        else:
+            description += (f" — Log #{found['id']}: {found['source']} {found['event_type']} "
+                            f"({found['timestamp']}, host={found['host'] or '-'}, {details}): {found['message']}")
 
     db.add_case_evidence(case["id"], evidence_type, reference_id, description, session.get("username", "unknown"))
     return jsonify({"ok": True})

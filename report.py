@@ -16,6 +16,7 @@ which calls the /api/report/<period> route in app.py.
 """
 
 import os
+import textwrap
 from datetime import datetime, timedelta
 from collections import Counter
 
@@ -50,6 +51,15 @@ def _period_range(period: str):
     return period, start, end
 
 
+def _cell(value, width: int) -> str:
+    """Text from an event, wrapped to its column and at most four lines. A name
+    with many line breaks made a row taller than the page, and then no report
+    could be built at all; a long one ran across the next columns."""
+    text = "".join(c if c.isprintable() else " " for c in str(value or "-")[:1000])
+    lines = textwrap.wrap(text, width) or ["-"]
+    return "\n".join(lines[:4] if len(lines) <= 4 else lines[:3] + ["..."])
+
+
 def _styles():
     styles = getSampleStyleSheet()
     styles.add(ParagraphStyle(
@@ -71,7 +81,7 @@ def build_report(period: str = "daily") -> str:
     period, start, end = _period_range(period)
 
     alerts = db.get_alerts_between(start.isoformat(), end.isoformat())
-    logs = db.get_logs_between(start.isoformat(), end.isoformat())
+    log_count = db.count_logs_between(start.isoformat(), end.isoformat())
 
     severity_counts = Counter(a["severity"] for a in alerts)
     rule_counts = Counter(a["rule_name"] for a in alerts)
@@ -103,7 +113,7 @@ def build_report(period: str = "daily") -> str:
     # ---- Summary numbers ----
     story.append(Paragraph("Summary", styles["SectionHeading"]))
     summary_data = [
-        ["Total Logs Collected", str(len(logs))],
+        ["Total Logs Collected", str(log_count)],
         ["Total Alerts", str(len(alerts))],
         ["Critical", str(severity_counts.get("Critical", 0))],
         ["High", str(severity_counts.get("High", 0))],
@@ -124,7 +134,7 @@ def build_report(period: str = "daily") -> str:
     story.append(Paragraph("Top Rules Triggered", styles["SectionHeading"]))
     if rule_counts:
         rule_data = [["Rule", "Count"]] + [
-            [rule, str(count)] for rule, count in rule_counts.most_common(10)
+            [_cell(rule, 70), str(count)] for rule, count in rule_counts.most_common(10)
         ]
         rule_table = Table(rule_data, colWidths=[4.3 * inch, 1 * inch])
         rule_table.setStyle(_table_style_with_header())
@@ -136,7 +146,7 @@ def build_report(period: str = "daily") -> str:
     story.append(Paragraph("MITRE ATT&amp;CK Techniques Observed", styles["SectionHeading"]))
     if mitre_counts:
         mitre_data = [["Technique ID", "Technique Name", "Count"]] + [
-            [tid, name, str(count)]
+            [_cell(tid, 17), _cell(name, 50), str(count)]
             for (tid, name), count in sorted(mitre_counts.items(), key=lambda x: -x[1])
         ]
         mitre_table = Table(mitre_data, colWidths=[1.2 * inch, 3.1 * inch, 1 * inch])
@@ -153,12 +163,12 @@ def build_report(period: str = "daily") -> str:
         for a in alerts:
             ts = a["timestamp"].replace("T", " ")[:19]
             alert_rows.append([
-                ts, a["severity"], a["rule_name"],
-                a["related_user"] or "-", a["mitre_id"] or "-",
+                _cell(ts, 19), _cell(a["severity"], 10), _cell(a["rule_name"], 38),
+                _cell(a["related_user"], 17), _cell(a["mitre_id"], 10),
             ])
         alert_table = Table(
             alert_rows,
-            colWidths=[1.3 * inch, 0.75 * inch, 2.35 * inch, 0.9 * inch, 0.7 * inch],
+            colWidths=[1.3 * inch, 0.75 * inch, 2.35 * inch, 1.4 * inch, 0.9 * inch],
             repeatRows=1,
         )
         style_cmds = _table_style_with_header()
