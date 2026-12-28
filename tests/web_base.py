@@ -30,6 +30,7 @@ class WebTestCase(unittest.TestCase):
         self.addCleanup(setattr, db, "DB_PATH", previous)
         db.DB_PATH = os.path.join(folder.name, "siem.db")
         db.init_db()
+        siem._refusals_reported.clear()
         for name, role in (("root", "Admin"), ("ana", "Analyst"), ("vic", "Viewer")):
             db.create_user(name, PASSWORD_HASH, role)
 

@@ -24,7 +24,9 @@ import hashlib
 import hmac
 import os
 import secrets
+import threading
 import time
+from datetime import datetime, timedelta
 
 from flask import current_app, session, redirect, url_for, request, flash, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -35,6 +37,7 @@ import paths
 ROLE_RANK = {"Viewer": 1, "Analyst": 2, "Admin": 3}
 
 MIN_PASSWORD_LENGTH = 8
+MAX_USERNAME_LENGTH = 150
 
 # What every older version gave its first admin. It is in the README of a
 # public repository, so it is not a password.
@@ -126,11 +129,61 @@ def set_password(user, new_password):
         os.remove(_initial_password_file())
 
 
+# Checked when the user does not exist, so that the answer takes as long as
+# for one who does and does not give the name away.
+_NOBODY = generate_password_hash(secrets.token_hex(16))
+
+
 def verify_login(username, password):
     user = db.get_user_by_username(username)
-    if user and check_password_hash(user["password_hash"], password):
+    if check_password_hash(user["password_hash"] if user else _NOBODY, password) and user:
         return user
     return None
+
+
+# The limits are counted from the attempts already recorded. Without this,
+# fifty parallel requests all pass the check before the first failure is
+# written. (It also keeps them from all hashing at once, 32 MB each.)
+_attempt_lock = threading.Lock()
+
+
+def attempt_login(username, password, ip, lockable=True):
+    """One password guess, within the limits. Returns (user, None), or
+    (None, reason) with reason "address", "locked" or "wrong".
+
+    A refused attempt is not recorded as a failure: the limits are sliding
+    windows, and counting refusals would keep them closed for as long as
+    anybody keeps trying."""
+    with _attempt_lock:
+        # The address check runs FIRST. A spraying attacker cycles usernames
+        # precisely so no single account ever locks, so checking the username
+        # first would let every attempt through.
+        if ip and db.is_ip_rate_limited(ip):
+            return None, "address"
+        if username and lockable and _is_locked(username, ip):
+            return None, "locked"
+        user = verify_login(username, password)
+        if username:
+            db.record_login_attempt(username, ip, user is not None)
+        return user, None if user else "wrong"
+
+
+def _is_locked(username, ip):
+    """The per-username lockout, except for an address this user has signed
+    in from before: there only the failures from that address count. Five
+    wrong passwords from anywhere would otherwise keep the real admin out
+    of the SIEM in the middle of an attack."""
+    if not db.is_username_locked(username):
+        return False
+    since = (datetime.utcnow() - timedelta(minutes=db.LOGIN_LOCKOUT_WINDOW_MINUTES)).isoformat()
+    conn = db.get_connection()
+    try:
+        known, failures = conn.execute(
+            "SELECT TOTAL(success), TOTAL(success = 0 AND timestamp >= ?) "
+            "FROM login_attempts WHERE username = ? AND ip = ?", (since, username, ip)).fetchone()
+    finally:
+        conn.close()
+    return not known or failures >= db.LOGIN_LOCKOUT_THRESHOLD
 
 
 # Sessions closed by a logout, with the time their eight hours are over
@@ -220,7 +273,7 @@ def role_required(min_role):
                 if _is_api_request():
                     return jsonify({"error": f"requires {min_role} role or higher"}), 403
                 flash(f"That action requires the '{min_role}' role or higher.", "error")
-                return redirect(request.referrer or url_for("dashboard"))
+                return redirect(url_for("dashboard"))
             return view(*args, **kwargs)
         return wrapped
     return decorator

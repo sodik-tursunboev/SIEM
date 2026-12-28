@@ -150,6 +150,15 @@ class StoredSecrets(unittest.TestCase):
         with tempfile.TemporaryDirectory() as data:
             self.assertEqual(self.run_app(data), self.run_app(data))
 
+    def test_the_proxy_header_counts_only_when_asked_for(self):
+        code = ("import app, auth\n"
+                "auth.attempt_login = lambda name, password, ip, **_: print('KEY=' + ip) or (None, None)\n"
+                "app.app.test_client().post('/login', headers={'X-Forwarded-For': '203.0.113.66, 203.0.113.7'})")
+        with tempfile.TemporaryDirectory() as data:
+            self.assertEqual(self.run_app(data, code), "127.0.0.1")
+            # The last entry is the proxy's own; the first is whatever the client sent.
+            self.assertEqual(self.run_app(data, code, SIEM_TRUSTED_PROXY="1"), "203.0.113.7")
+
     def test_a_cut_short_session_key_is_replaced(self):
         for left in ("", "ab12"):
             with self.subTest(left=left), tempfile.TemporaryDirectory() as data:

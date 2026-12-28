@@ -26,6 +26,7 @@ from flask import (
     Flask, render_template, jsonify, send_file, abort, request, Response,
     session, redirect, url_for, flash,
 )
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash
 
 import database as db
@@ -94,6 +95,17 @@ app.secret_key = _secret
 
 
 # ---------------------------------------------------------------------
+# Behind a reverse proxy
+# ---------------------------------------------------------------------
+# There every request comes from the proxy's address, so fifteen wrong
+# passwords from anybody would close the login for everybody. Set
+# SIEM_TRUSTED_PROXY=1 to use the address that ONE proxy in front reports.
+# Off by default: without a proxy the client writes that header itself.
+if os.environ.get("SIEM_TRUSTED_PROXY") == "1":
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+
+
+# ---------------------------------------------------------------------
 # Session cookie hardening
 # ---------------------------------------------------------------------
 # HTTPONLY blocks JavaScript from reading the session cookie, so an XSS
@@ -142,6 +154,33 @@ def _security_headers(resp):
 # Auth
 # ---------------------------------------------------------------------
 
+def _page_after_login(target):
+    """`next` comes from the address bar, so it may only name a page of this
+    site. Browsers read "//host" and "/\\host" as another site, and drop
+    tabs and line breaks before they look."""
+    if (not target or not target.startswith("/") or target.startswith("//")
+            or "\\" in target or any(ord(c) < 32 for c in target)):
+        return url_for("dashboard")
+    return target
+
+
+# Which refused logins were reported, and when.
+_refusals_reported = {}
+
+
+def _report_refused_login(*who, **event):
+    """Once a minute for the same address (and account). Anybody can send
+    refused logins as fast as the network allows, and each event is stored,
+    run through every rule and raises another Critical alert - and an email."""
+    now = time_module.monotonic()
+    if now - _refusals_reported.get(who, float("-inf")) < 60:
+        return
+    if len(_refusals_reported) > 1000:
+        _refusals_reported.clear()
+    _refusals_reported[who] = now
+    collector.save_event(source="SIEM", event_id=rules.EVENT_SIEM_LOGIN_FAILED, host="mini-siem", **event)
+
+
 def _login_page():
     return render_template("login.html", initial_password=auth.initial_password_pending())
 
@@ -149,21 +188,25 @@ def _login_page():
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
-        username = request.form.get("username", "").strip()
+        # Cut, because every failed name is stored several times over.
+        username = request.form.get("username", "").strip()[:auth.MAX_USERNAME_LENGTH]
         password = request.form.get("password", "")
         client_ip = request.remote_addr or ""
 
-        # Per-IP check runs FIRST, before the username lockout. Order
-        # matters: a spraying attacker cycles usernames precisely so no
-        # single account ever locks, so checking the username first would
-        # let every attempt through. Checking the source address first
-        # catches the pattern the username lockout is blind to.
-        if client_ip and db.is_ip_rate_limited(client_ip):
-            db.record_login_attempt(username, client_ip, False)
-            collector.save_event(
-                source="SIEM", event_id=rules.EVENT_SIEM_LOGIN_FAILED,
-                event_type="SIEM_LoginRateLimited", user=username, source_ip=client_ip,
-                host="mini-siem",
+        # The demo password is public, so locking that name protects nothing
+        # and lets one visitor keep out all the others.
+        user, refused = auth.attempt_login(username, password, client_ip,
+                                           lockable=not (PUBLIC_DEMO and username == "demo"))
+        if user:
+            auth.start_session(user)
+            return redirect(_page_after_login(request.args.get("next")))
+
+        # Every refusal feeds the SIEM's own detection pipeline, since someone
+        # hammering its login is exactly the kind of thing worth an analyst
+        # seeing.
+        if refused == "address":
+            _report_refused_login(
+                client_ip, event_type="SIEM_LoginRateLimited", user=username, source_ip=client_ip,
                 message=f"Login attempt from {client_ip} rejected - source address "
                         f"rate limited after repeated failures across accounts. "
                         f"Consistent with password spraying.",
@@ -171,35 +214,20 @@ def login():
             flash("Too many failed attempts from this address. Try again in a few minutes.", "error")
             return _login_page()
 
-        # Locked out - reject before even checking the password. Still
-        # record the attempt and feed it into the SIEM's own detection
-        # pipeline, since someone hammering a locked account is exactly
-        # the kind of thing worth an analyst seeing.
-        if username and db.is_username_locked(username):
-            db.record_login_attempt(username, client_ip, False)
-            collector.save_event(
-                source="SIEM", event_id=rules.EVENT_SIEM_LOGIN_FAILED,
-                event_type="SIEM_LoginAttemptWhileLocked", user=username, source_ip=client_ip,
-                host="mini-siem",
+        if refused == "locked":
+            _report_refused_login(
+                client_ip, username, event_type="SIEM_LoginAttemptWhileLocked", user=username, source_ip=client_ip,
                 message=f"Login attempt for '{username}' rejected - account temporarily "
                         f"locked after repeated recent failures.",
             )
             flash(f"Too many failed attempts for '{username}'. Try again in a few minutes.", "error")
             return _login_page()
 
-        user = auth.verify_login(username, password)
-        if user:
-            db.record_login_attempt(username, client_ip, True)
-            auth.start_session(user)
-            next_url = request.args.get("next") or url_for("dashboard")
-            return redirect(next_url)
-
-        # Failed login - record it AND feed it into the SIEM's own detection
-        # pipeline (same rules.evaluate() every other log goes through), so
-        # rule_siem_login_brute_force can catch repeated attempts and it
-        # shows up in the dashboard/alerts like any other threat.
+        # Failed login - goes through the same rules.evaluate() every other
+        # log goes through, so rule_siem_login_brute_force can catch repeated
+        # attempts and it shows up in the dashboard/alerts like any other
+        # threat.
         if username:
-            db.record_login_attempt(username, client_ip, False)
             collector.save_event(
                 source="SIEM", event_id=rules.EVENT_SIEM_LOGIN_FAILED, event_type="SIEM_FailedLogin",
                 user=username, source_ip=client_ip, host="mini-siem",
@@ -292,6 +320,9 @@ def api_create_user():
     if problem:
         flash(problem, "error")
         return redirect(url_for("users_page"))
+    if len(username) > auth.MAX_USERNAME_LENGTH:
+        flash(f"Usernames can have {auth.MAX_USERNAME_LENGTH} characters at most.", "error")
+        return redirect(url_for("users_page"))
     if db.get_user_by_username(username):
         flash(f"User '{username}' already exists.", "error")
         return redirect(url_for("users_page"))
@@ -340,12 +371,16 @@ def account_page():
 
         user = db.get_user_by_id(session["user_id"])
         problem = auth.password_problem(new_password)
+        # Within the same limits as the login: somebody at an unlocked
+        # browser should not get to guess the password here instead.
+        _, refused = auth.attempt_login(user["username"], current_password, request.remote_addr or "")
         if PUBLIC_DEMO and user["username"] == "demo":
             # Every visitor signs in with it: one of them must not be able
             # to lock out the others.
             flash("The shared demo password can't be changed.", "error")
-        elif not auth.verify_login(user["username"], current_password):
-            flash("Current password is incorrect.", "error")
+        elif refused:
+            flash("Current password is incorrect." if refused == "wrong" else
+                  "Too many failed attempts. Try again in a few minutes.", "error")
         elif problem:
             flash(problem, "error")
         elif new_password != confirm_password:
