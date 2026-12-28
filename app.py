@@ -182,9 +182,7 @@ def login():
         user = auth.verify_login(username, password)
         if user:
             db.record_login_attempt(username, client_ip, True)
-            session["user_id"] = user["id"]
-            session["username"] = user["username"]
-            session["role"] = user["role"]
+            auth.start_session(user)
             next_url = request.args.get("next") or url_for("dashboard")
             return redirect(next_url)
 
@@ -205,7 +203,7 @@ def login():
 
 @app.route("/logout")
 def logout():
-    session.clear()
+    auth.end_session()
     return redirect(url_for("login"))
 
 
@@ -312,6 +310,8 @@ def api_reset_user_password(user_id):
         flash("Password must be at least 4 characters.", "error")
         return redirect(url_for("users_page"))
     db.update_user_password(user_id, generate_password_hash(new_password))
+    if user_id == session["user_id"]:
+        auth.start_session(db.get_user_by_id(user_id))   # everyone else holding it is signed out
     flash("Password updated.", "ok")
     return redirect(url_for("users_page"))
 
@@ -335,6 +335,7 @@ def account_page():
             flash("New password and confirmation don't match.", "error")
         else:
             db.update_user_password(user["id"], generate_password_hash(new_password))
+            auth.start_session(db.get_user_by_id(user["id"]))   # signs out every other session
             flash("Password changed successfully.", "ok")
     return render_template("account.html")
 

@@ -20,9 +20,13 @@ the console warning printed at startup and the README.
 
 from functools import wraps
 
+import hashlib
+import hmac
 import os
+import secrets
+import time
 
-from flask import session, redirect, url_for, request, flash, jsonify
+from flask import current_app, session, redirect, url_for, request, flash, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
 
 import database as db
@@ -84,10 +88,62 @@ def verify_login(username, password):
     return None
 
 
+# Sessions closed by a logout, with the time their eight hours are over
+# anyway. The cookie is signed but lives in the browser, so clearing it
+# there does nothing to a copy. Kept in memory: a restart forgets it, and
+# a copied cookie then works again until those eight hours are over.
+_ended_sessions = {}
+
+
+def _password_stamp(user):
+    """Changes whenever the password does. Keyed, because anyone holding
+    the cookie can read what is inside it."""
+    return hmac.new(current_app.secret_key.encode(), user["password_hash"].encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def start_session(user):
+    """The only way a session begins, and begins again after the user's own
+    password change."""
+    session.clear()
+    session["user_id"] = user["id"]
+    session["username"] = user["username"]
+    session["role"] = user["role"]
+    session["stamp"] = _password_stamp(user)
+    session["sid"] = secrets.token_hex(16)
+    session["started"] = int(time.time())
+
+
+def _session_lifetime():
+    return current_app.permanent_session_lifetime.total_seconds()
+
+
+def end_session():
+    now = time.time()
+    for sid in [s for s, over in list(_ended_sessions.items()) if over < now]:
+        _ended_sessions.pop(sid, None)
+    if "sid" in session:
+        _ended_sessions[session["sid"]] = now + _session_lifetime()
+    session.clear()
+
+
 def current_user():
+    """The signed-in user as the database has them NOW, or None. The cookie
+    only says who signed in and when: a user who has been deleted, or whose
+    password has changed since, is signed out, and the role comes from the
+    database, so a lower role applies at once."""
     if "user_id" not in session:
         return None
-    return db.get_user_by_id(session["user_id"])
+    user = db.get_user_by_id(session["user_id"])
+    if (user is None
+            or session.get("sid") in _ended_sessions
+            or time.time() - session.get("started", 0) > _session_lifetime()
+            or not hmac.compare_digest(session.get("stamp", ""), _password_stamp(user))):
+        session.clear()
+        return None
+    if session.get("role") != user["role"]:
+        session["role"] = user["role"]   # the templates read it from here
+    return user
 
 
 def _is_api_request():
@@ -97,7 +153,7 @@ def _is_api_request():
 def login_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
-        if "user_id" not in session:
+        if current_user() is None:
             if _is_api_request():
                 return jsonify({"error": "login required"}), 401
             return redirect(url_for("login", next=request.path))
@@ -110,12 +166,12 @@ def role_required(min_role):
     def decorator(view):
         @wraps(view)
         def wrapped(*args, **kwargs):
-            if "user_id" not in session:
+            user = current_user()
+            if user is None:
                 if _is_api_request():
                     return jsonify({"error": "login required"}), 401
                 return redirect(url_for("login", next=request.path))
-            user_role = session.get("role", "Viewer")
-            if ROLE_RANK.get(user_role, 0) < ROLE_RANK.get(min_role, 99):
+            if ROLE_RANK.get(user["role"], 0) < ROLE_RANK.get(min_role, 99):
                 if _is_api_request():
                     return jsonify({"error": f"requires {min_role} role or higher"}), 403
                 flash(f"That action requires the '{min_role}' role or higher.", "error")
