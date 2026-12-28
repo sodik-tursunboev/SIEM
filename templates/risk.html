@@ -4,11 +4,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Mini SIEM — Risk Scoring</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
-<script>(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
+<script nonce="{{ csp_nonce }}">(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
 <style>
   .risk-bar-track { background:var(--ink); border-radius:4px; height:8px; overflow:hidden; margin-top:6px; }
   .risk-bar-fill { height:100%; border-radius:4px; }
@@ -28,7 +26,7 @@
       Risk Scoring
       <span>
         <label style="font-family:var(--mono);font-size:10px;color:var(--text-dim);text-transform:uppercase;">Window</label>
-        <select id="f-days" onchange="loadRisk();" style="background:var(--ink);border:1px solid var(--border);color:var(--text);font-family:var(--sans);font-size:12px;padding:5px 8px;border-radius:6px;">
+        <select id="f-days" data-change="loadRisk" style="background:var(--ink);border:1px solid var(--border);color:var(--text);font-family:var(--sans);font-size:12px;padding:5px 8px;border-radius:6px;">
           <option value="1">Last 24 hours</option>
           <option value="7" selected>Last 7 days</option>
           <option value="30">Last 30 days</option>
@@ -52,7 +50,7 @@
 </main>
 <footer>Mini SIEM · Risk Scoring</footer>
 
-<script>
+<script nonce="{{ csp_nonce }}">
 function riskColor(score){
   if (score >= 30) return 'var(--accent)';
   if (score >= 15) return 'var(--accent)';
@@ -88,6 +86,8 @@ async function loadRisk(){
   renderList('risk-users', data.users, 'user');
   renderList('risk-hosts', data.hosts, 'host');
 }
+
+onEvent('change', {loadRisk});
 
 loadRisk();
 </script>

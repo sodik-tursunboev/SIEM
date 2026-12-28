@@ -4,11 +4,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Mini SIEM — Sentinel BAS</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
-<script>(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
+<script nonce="{{ csp_nonce }}">(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
 <style>
   .coverage-grid { display:grid; grid-template-columns:repeat(5, 1fr); gap:16px; margin-bottom:18px; }
   .coverage-pct { font-family:var(--mono); font-size:34px; font-weight:600; }
@@ -37,7 +35,7 @@
       <div class="card"><div class="label">Missed</div><div class="coverage-pct status-Missed" id="stat-missed">0</div></div>
       <div class="card"><div class="label">Pending</div><div class="coverage-pct status-Pending" id="stat-pending">0</div></div>
     </div>
-    <button class="btn btn-primary" onclick="rescore()">Rescore Pending</button>
+    <button class="btn btn-primary" data-click="rescore">Rescore Pending</button>
   </div>
 
   <div class="card">
@@ -53,7 +51,7 @@
 </main>
 <footer>Mini SIEM · Sentinel BAS</footer>
 
-<script>
+<script nonce="{{ csp_nonce }}">
 async function loadCoverage(){
   const r = await fetch('/api/bas/coverage');
   const s = await r.json();
@@ -94,6 +92,8 @@ async function refreshAll(){
   await loadCoverage();
   await loadRuns();
 }
+
+onEvent('click', {rescore});
 
 refreshAll();
 setInterval(refreshAll, 5000);

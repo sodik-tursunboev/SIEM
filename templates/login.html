@@ -4,8 +4,6 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Mini SIEM — Login</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
 <style>
@@ -45,7 +43,9 @@
       <button class="btn btn-primary" type="submit">Sign in</button>
     </form>
 
-    <div class="hint">First time? Default login is admin / admin123 — change it after signing in.</div>
+    {% if initial_password %}
+    <div class="hint">First time? Sign in as admin. The password is in the console window and in initial_admin_password.txt in the data folder.</div>
+    {% endif %}
   </div>
 </body>
 </html>

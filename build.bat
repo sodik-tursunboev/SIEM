@@ -10,8 +10,8 @@ python --version || (echo Python not found on PATH. & exit /b 1)
 echo.
 echo [2/4] Installing build + runtime dependencies...
 python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-python -m pip install pyinstaller>=6.15.0 waitress==3.0.2
+python -m pip install -r requirements.txt || (echo Dependency install failed. & exit /b 1)
+python -m pip install "pyinstaller>=6.15.0" waitress==3.0.2
 if errorlevel 1 (echo Dependency install failed. & exit /b 1)
 
 echo.

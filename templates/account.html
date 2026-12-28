@@ -4,11 +4,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Mini SIEM — My Account</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
-<script>(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
+<script nonce="{{ csp_nonce }}">(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
 </head>
 <body>
 {% include '_nav.html' %}
@@ -31,11 +29,11 @@
       </div>
       <div>
         <label class="field-label">New password</label>
-        <input type="password" name="new_password" required minlength="4">
+        <input type="password" name="new_password" required minlength="8">
       </div>
       <div>
         <label class="field-label">Confirm new password</label>
-        <input type="password" name="confirm_password" required minlength="4">
+        <input type="password" name="confirm_password" required minlength="8">
       </div>
       <button class="btn btn-primary" type="submit">Change password</button>
     </form>

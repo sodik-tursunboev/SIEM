@@ -43,6 +43,7 @@ import os
 import sys
 
 APP_NAME = "MiniSIEM"
+MAX_REQUEST_BYTES = 1024 * 1024
 
 
 def is_frozen() -> bool:
@@ -73,7 +74,13 @@ def data_dir() -> str:
     else:
         base = os.path.expanduser(f"~/.local/share/{APP_NAME}")
 
-    os.makedirs(base, exist_ok=True)
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    # The logs, the keys and the user table are nobody else's business, and
+    # the usual umask leaves a new folder readable by every local user.
+    # Windows: %LOCALAPPDATA% already belongs to this user alone. A folder
+    # picked with SIEM_DATA_DIR keeps the permissions its owner gave it.
+    if os.name == "posix" and not override:
+        os.chmod(base, 0o700)
     return base
 
 
@@ -84,3 +91,11 @@ def data_path(*parts) -> str:
     if parent:
         os.makedirs(parent, exist_ok=True)
     return full
+
+
+def write_private(path: str, text: str) -> None:
+    """Writes a secret that only this user may read. (On Windows the mode
+    says nothing about who can read; the folder's own rights decide.)"""
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        os.chmod(path, 0o600)   # the mode above only applies to a new file
+        f.write(text)

@@ -27,20 +27,20 @@ function escapeHtml(value){
 }
 
 /**
- * For embedding a value inside an inline event handler's JS string literal,
- * e.g. onclick="doThing('${escapeJsAttr(value)}')" - escapeHtml() alone is
- * NOT safe here. The browser HTML-decodes the attribute value BEFORE the
- * JS engine parses it as code, so an HTML-entity-escaped quote (&#39;)
- * gets decoded back into a literal quote by the time JS sees it - which
- * re-opens the exact string-breakout this is trying to prevent. This
- * needs the single quote backslash-escaped (survives HTML decoding as a
- * literal two-character sequence, correctly escaping the JS string), and
- * the double quote HTML-entity-escaped (needed since the outer attribute
- * itself is double-quoted).
+ * Says what this page's buttons and fields do. The element names the action,
+ * and carries what it needs in data attributes, which are never run as code:
+ *
+ *   <button data-click="deleteIoc" data-arg="3">Remove</button>
+ *   onEvent('click', {deleteIoc: el => deleteIoc(el.dataset.arg)});
+ *
+ * An inline onclick="..." does not work here: the Content-Security-Policy
+ * blocks it, so that markup which slipped past escapeHtml() can't run either.
  */
-function escapeJsAttr(value){
-  if (value === null || value === undefined) return '';
-  return String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function onEvent(type, actions){
+  document.addEventListener(type, event => {
+    const el = event.target.closest(`[data-${type}]`);   // the innermost one only
+    if (el && Object.hasOwn(actions, el.dataset[type])) actions[el.dataset[type]](el, event);
+  });
 }
 
 /** Shared timestamp formatter - identical logic was duplicated on every

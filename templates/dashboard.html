@@ -4,11 +4,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Mini SIEM — SOC Dashboard</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
-<script>
+<script nonce="{{ csp_nonce }}">
   // Apply saved theme before first paint so there's no flash of the wrong theme.
   (function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();
 </script>
@@ -52,7 +50,7 @@
   <div class="card" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
     <span style="font-family:var(--mono); font-size:12px; color:var(--text-dim);">Live feed <b style="color:var(--signal);">●</b> auto-refresh 3s</span>
     <div style="display:flex; gap:8px;">
-      <button class="btn" onclick="generateAiSummary();" id="ai-summary-btn">AI SUMMARY / 24H</button>
+      <button class="btn" data-click="generateAiSummary" id="ai-summary-btn">AI SUMMARY / 24H</button>
       <a class="btn" href="/api/report/daily">DAILY REPORT</a>
       <a class="btn" href="/api/report/weekly">WEEKLY REPORT</a>
     </div>
@@ -121,14 +119,14 @@
 
       <input type="text" id="f-alerts-search" placeholder="Search rule, user, IP...">
 
-      <button class="btn" onclick="alertsLimit=25; refreshAlerts();">Apply</button>
-      <button class="btn btn-reset" onclick="resetAlertFilters();">Reset</button>
+      <button class="btn" data-click="applyAlertFilters">Apply</button>
+      <button class="btn btn-reset" data-click="resetAlertFilters">Reset</button>
       <a class="btn" id="alerts-export-link" href="/api/alerts/export.csv">EXPORT CSV</a>
     </div>
 
     <div class="table-wrap" id="alerts-table"></div>
     <div class="load-more-wrap" id="alerts-load-more" style="display:none;">
-      <button class="btn" onclick="alertsLimit += 25; refreshAlerts();">Load more</button>
+      <button class="btn" data-click="moreAlerts">Load more</button>
     </div>
   </div>
 
@@ -150,14 +148,14 @@
 
       <input type="text" id="f-logs-search" placeholder="Search event, user, host, IP, message...">
 
-      <button class="btn" onclick="logsLimit=25; refreshLogs();">Apply</button>
-      <button class="btn btn-reset" onclick="resetLogFilters();">Reset</button>
+      <button class="btn" data-click="applyLogFilters">Apply</button>
+      <button class="btn btn-reset" data-click="resetLogFilters">Reset</button>
       <a class="btn" id="logs-export-link" href="/api/logs/export.csv">EXPORT CSV</a>
     </div>
 
     <div class="table-wrap" id="logs-table"></div>
     <div class="load-more-wrap" id="logs-load-more" style="display:none;">
-      <button class="btn" onclick="logsLimit += 25; refreshLogs();">Load more</button>
+      <button class="btn" data-click="moreLogs">Load more</button>
     </div>
   </div>
 
@@ -165,11 +163,11 @@
 
 <footer>Mini SIEM · built for portfolio &amp; SOC analyst practice · rules-based detection engine</footer>
 
-<script>
+<script nonce="{{ csp_nonce }}">
 // Declared first, before anything that could throw (like Chart.js failing
 // to load from the CDN on a locked-down network) - if that happens below,
 // we still want the tables/filters/stats to keep working even though the
-// charts won't render. An error partway through a <script> block halts
+// charts won't render. An error partway through a <script nonce="{{ csp_nonce }}"> block halts
 // everything after it, so state used everywhere needs to be safe early.
 let alertsLimit = 25;
 let logsLimit = 25;
@@ -294,7 +292,7 @@ async function refreshAlerts(){
       <td>${escapeHtml(a.related_user)||'-'}</td>
       <td>${mitre}</td>
       <td>
-        <select class="status-select st-${a.status}" onchange="setAlertStatus(${a.id}, this.value)">
+        <select class="status-select st-${a.status}" data-change="setAlertStatus" data-arg="${a.id}">
           <option value="New" ${a.status==='New'?'selected':''}>New</option>
           <option value="Acknowledged" ${a.status==='Acknowledged'?'selected':''}>Acknowledged</option>
           <option value="Resolved" ${a.status==='Resolved'?'selected':''}>Resolved</option>
@@ -359,6 +357,15 @@ async function generateAiSummary(){
 }
 
 function refreshAll(){ refreshStats(); refreshAlerts(); refreshLogs(); }
+onEvent('click', {
+  generateAiSummary, resetAlertFilters, resetLogFilters,
+  applyAlertFilters: () => { alertsLimit = 25; refreshAlerts(); },
+  moreAlerts: () => { alertsLimit += 25; refreshAlerts(); },
+  applyLogFilters: () => { logsLimit = 25; refreshLogs(); },
+  moreLogs: () => { logsLimit += 25; refreshLogs(); },
+});
+onEvent('change', {setAlertStatus: el => setAlertStatus(el.dataset.arg, el.value)});
+
 refreshAll();
 setInterval(refreshAll, 3000);
 </script>

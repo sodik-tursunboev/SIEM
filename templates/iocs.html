@@ -4,11 +4,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Mini SIEM — IOC Watchlist</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
-<script>(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
+<script nonce="{{ csp_nonce }}">(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
 </head>
 <body>
 {% include '_nav.html' %}
@@ -29,7 +27,7 @@
       </select>
       <label>Description</label>
       <input type="text" id="new-desc" placeholder="why is this on the list?" style="min-width:220px;">
-      <button class="btn btn-primary" onclick="addIoc();">Add to watchlist</button>
+      <button class="btn btn-primary" data-click="addIoc">Add to watchlist</button>
     </div>
     <div class="table-wrap" id="ioc-table"></div>
   </div>
@@ -39,7 +37,7 @@
     <div class="panel-sub">Didn't have this on the watchlist when it happened? Search anyway - checks IP, user, host, and message text across every log ever collected.</div>
     <div class="filterbar">
       <input type="text" id="search-indicator" placeholder="IP, username, hostname, or text fragment..." style="min-width:280px;">
-      <button class="btn btn-primary" onclick="searchIndicator();">Search history</button>
+      <button class="btn btn-primary" data-click="searchIndicator">Search history</button>
     </div>
     <div class="table-wrap" id="search-results"></div>
   </div>
@@ -47,7 +45,7 @@
 </main>
 <footer>Mini SIEM · IOC Watchlist</footer>
 
-<script>
+<script nonce="{{ csp_nonce }}">
 function fmtTime(iso){ const d = new Date(iso + 'Z'); return d.toLocaleString([], {month:'short', day:'2-digit', hour:'2-digit', minute:'2-digit'}); }
 
 async function loadIocs(){
@@ -60,7 +58,7 @@ async function loadIocs(){
   for (const i of iocs){
     html += `<tr><td>${escapeHtml(i.indicator)}</td><td><span class="badge badge-Viewer">${escapeHtml(i.ioc_type)}</span></td>
       <td>${escapeHtml(i.description)||'-'}</td><td>${escapeHtml(i.added_by)||'-'}</td><td>${fmtTime(i.created_at)}</td>
-      <td><button class="btn btn-danger" onclick="deleteIoc(${i.id})">Remove</button></td></tr>`;
+      <td><button class="btn btn-danger" data-click="deleteIoc" data-arg="${i.id}">Remove</button></td></tr>`;
   }
   html += '</tbody></table>';
   container.innerHTML = html;
@@ -100,6 +98,8 @@ async function searchIndicator(){
   html += '</tbody></table>';
   container.innerHTML = html;
 }
+
+onEvent('click', {addIoc, searchIndicator, deleteIoc: el => deleteIoc(el.dataset.arg)});
 
 loadIocs();
 </script>

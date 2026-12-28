@@ -11,21 +11,24 @@ auto-generates daily/weekly reports, starts the syslog listener, and
 
 Run: python app.py
 Then open: http://127.0.0.1:5000
-First login: username "admin", password "admin123" - CHANGE IT immediately
-via User Management (top nav, Admin role only).
+First login: username "admin" with the password printed at the first start
+(also saved in the data folder until you change it under My Account).
 """
 
 import os
+import re
 import csv
 import io
 import secrets
 import threading
 import time as time_module
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 from flask import (
     Flask, render_template, jsonify, send_file, abort, request, Response,
-    session, redirect, url_for, flash,
+    session, redirect, url_for, flash, make_response, g,
 )
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash
 
 import database as db
@@ -79,14 +82,29 @@ if not PUBLIC_DEMO:
 
 # Persist the session-signing secret across restarts (in a gitignored-style
 # local file) so people don't get logged out every time the app restarts.
+# Whoever can read it can sign themselves in as anyone, so it is written for
+# this user only - again on every start, for a file an older version left
+# readable. A key cut short by a full disk or a crash is replaced.
 _SECRET_PATH = paths.data_path("instance_secret.key")
+_secret = ""
 if os.path.exists(_SECRET_PATH):
-    app.secret_key = open(_SECRET_PATH, "r").read().strip()
-else:
-    key = secrets.token_hex(32)
-    with open(_SECRET_PATH, "w") as f:
-        f.write(key)
-    app.secret_key = key
+    with open(_SECRET_PATH, "r") as f:
+        _secret = f.read().strip()
+if len(_secret) < 32:
+    _secret = secrets.token_hex(32)
+paths.write_private(_SECRET_PATH, _secret)
+app.secret_key = _secret
+
+
+# ---------------------------------------------------------------------
+# Behind a reverse proxy
+# ---------------------------------------------------------------------
+# There every request comes from the proxy's address, so fifteen wrong
+# passwords from anybody would close the login for everybody. Set
+# SIEM_TRUSTED_PROXY=1 to use the address that ONE proxy in front reports.
+# Off by default: without a proxy the client writes that header itself.
+if os.environ.get("SIEM_TRUSTED_PROXY") == "1":
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 
 
 # ---------------------------------------------------------------------
@@ -103,7 +121,32 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("SIEM_HTTPS") == "1",
     PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+    # Without it a request may be as large as the sender likes. Nothing this
+    # app accepts comes near (launcher.py gives waitress the same limit).
+    MAX_CONTENT_LENGTH=paths.MAX_REQUEST_BYTES,
 )
+
+
+@app.before_request
+def _refuse_other_sites():
+    """The rest of the CSRF defence. SameSite=Lax compares the site, and a
+    site has no port: a page of any other web app on this machine
+    (http://127.0.0.1:8080) counts as ours, and approving a SOAR action or
+    creating a user takes nothing but a plain form. Browsers send Origin
+    with every POST. Forwarders and scripts send none, and no cookie."""
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return
+    origin = request.headers.get("Origin")
+    if origin is not None and urlsplit(origin).netloc != request.host:
+        return jsonify({"error": f"request came from another site: {origin} is not {request.host}. "
+                                 "If a reverse proxy is in front, it must pass on the Host header."}), 403
+
+
+@app.before_request
+def _no_forwarder_key_in_the_demo():
+    """The BAS runner's two routes take the ingest key as well."""
+    if PUBLIC_DEMO and request.endpoint in ("bas.api_start_test_run", "bas.api_end_test_run"):
+        abort(404)
 
 
 @app.after_request
@@ -111,24 +154,28 @@ def _security_headers(resp):
     """Defence-in-depth response headers applied to every route."""
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
-    resp.headers["Referrer-Policy"] = "no-referrer"
+    # Not "no-referrer": with that, browsers send "Origin: null" with our own
+    # forms, and _refuse_other_sites() could not tell them from anyone's.
+    resp.headers["Referrer-Policy"] = "same-origin"
     resp.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
-    # KNOWN LIMITATION: 'unsafe-inline' is present on script-src because
-    # all 18 templates carry inline <script> blocks - removing it blocks
-    # every page's JavaScript. That weakens CSP's XSS containment, so it
-    # is deliberate and documented rather than quietly ignored. Proper fix
-    # is per-request nonces (see README hardening notes). The other
-    # directives still hold: no external script origins, no framing, no
-    # object/embed, base-uri locked.
+    # Scripts run from static/ or with this response's nonce, nothing else:
+    # no inline handler (see onEvent in utils.js) and no injected <script>.
+    # style-src keeps 'unsafe-inline' for the many style attributes, which
+    # can deface a page but not run code.
+    nonce = f" 'nonce-{g.csp_nonce}'" if "csp_nonce" in g else ""
     resp.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline'; "
+        f"script-src 'self'{nonce}; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; "
         "object-src 'none'; "
         "base-uri 'self'; "
+        "form-action 'self'; "
         "frame-ancestors 'none'"
     )
+    # Otherwise the back button shows the logs again after a logout.
+    if request.endpoint != "static":
+        resp.headers["Cache-Control"] = "no-store"
     if os.environ.get("SIEM_HTTPS") == "1":
         resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return resp
@@ -138,81 +185,102 @@ def _security_headers(resp):
 # Auth
 # ---------------------------------------------------------------------
 
+def _page_after_login(target):
+    """`next` comes from the address bar, so it may only name a page of this
+    site. Browsers read "//host" and "/\\host" as another site, and drop
+    tabs and line breaks before they look."""
+    if (not target or not target.startswith("/") or target.startswith("//")
+            or "\\" in target or any(ord(c) < 32 for c in target)):
+        return url_for("dashboard")
+    return target
+
+
+# Which refused logins were reported, and when.
+_refusals_reported = {}
+
+
+def _report_refused_login(*who, **event):
+    """Once a minute for the same address (and account). Anybody can send
+    refused logins as fast as the network allows, and each event is stored,
+    run through every rule and raises another Critical alert - and an email."""
+    now = time_module.monotonic()
+    if now - _refusals_reported.get(who, float("-inf")) < 60:
+        return
+    if len(_refusals_reported) > 1000:
+        _refusals_reported.clear()
+    _refusals_reported[who] = now
+    collector.save_event(source="SIEM", event_id=rules.EVENT_SIEM_LOGIN_FAILED, host="mini-siem", **event)
+
+
+def _login_page():
+    return render_template("login.html", initial_password=auth.initial_password_pending())
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
-        username = request.form.get("username", "").strip()
+        # Cut, because every failed name is stored several times over.
+        username = request.form.get("username", "").strip()[:auth.MAX_USERNAME_LENGTH]
         password = request.form.get("password", "")
         client_ip = request.remote_addr or ""
 
-        # Per-IP check runs FIRST, before the username lockout. Order
-        # matters: a spraying attacker cycles usernames precisely so no
-        # single account ever locks, so checking the username first would
-        # let every attempt through. Checking the source address first
-        # catches the pattern the username lockout is blind to.
-        if client_ip and db.is_ip_rate_limited(client_ip):
-            db.record_login_attempt(username, client_ip, False)
-            collector.save_event(
-                source="SIEM", event_id=rules.EVENT_SIEM_LOGIN_FAILED,
-                event_type="SIEM_LoginRateLimited", user=username, source_ip=client_ip,
-                host="mini-siem",
+        # The demo password is public, so locking that name protects nothing
+        # and lets one visitor keep out all the others.
+        user, refused = auth.attempt_login(username, password, client_ip,
+                                           lockable=not (PUBLIC_DEMO and username == "demo"))
+        if user:
+            auth.start_session(user)
+            return redirect(_page_after_login(request.args.get("next")))
+
+        # Every refusal feeds the SIEM's own detection pipeline, since someone
+        # hammering its login is exactly the kind of thing worth an analyst
+        # seeing.
+        if refused == "address":
+            _report_refused_login(
+                client_ip, event_type="SIEM_LoginRateLimited", user=username, source_ip=client_ip,
                 message=f"Login attempt from {client_ip} rejected - source address "
                         f"rate limited after repeated failures across accounts. "
                         f"Consistent with password spraying.",
             )
             flash("Too many failed attempts from this address. Try again in a few minutes.", "error")
-            return render_template("login.html")
+            return _login_page()
 
-        # Locked out - reject before even checking the password. Still
-        # record the attempt and feed it into the SIEM's own detection
-        # pipeline, since someone hammering a locked account is exactly
-        # the kind of thing worth an analyst seeing.
-        if username and db.is_username_locked(username):
-            db.record_login_attempt(username, client_ip, False)
-            collector.save_event(
-                source="SIEM", event_id=rules.EVENT_SIEM_LOGIN_FAILED,
-                event_type="SIEM_LoginAttemptWhileLocked", user=username, source_ip=client_ip,
-                host="mini-siem",
+        if refused == "locked":
+            _report_refused_login(
+                client_ip, username, event_type="SIEM_LoginAttemptWhileLocked", user=username, source_ip=client_ip,
                 message=f"Login attempt for '{username}' rejected - account temporarily "
                         f"locked after repeated recent failures.",
             )
             flash(f"Too many failed attempts for '{username}'. Try again in a few minutes.", "error")
-            return render_template("login.html")
+            return _login_page()
 
-        user = auth.verify_login(username, password)
-        if user:
-            db.record_login_attempt(username, client_ip, True)
-            session["user_id"] = user["id"]
-            session["username"] = user["username"]
-            session["role"] = user["role"]
-            next_url = request.args.get("next") or url_for("dashboard")
-            return redirect(next_url)
-
-        # Failed login - record it AND feed it into the SIEM's own detection
-        # pipeline (same rules.evaluate() every other log goes through), so
-        # rule_siem_login_brute_force can catch repeated attempts and it
-        # shows up in the dashboard/alerts like any other threat.
+        # Failed login - goes through the same rules.evaluate() every other
+        # log goes through, so rule_siem_login_brute_force can catch repeated
+        # attempts and it shows up in the dashboard/alerts like any other
+        # threat.
         if username:
-            db.record_login_attempt(username, client_ip, False)
             collector.save_event(
                 source="SIEM", event_id=rules.EVENT_SIEM_LOGIN_FAILED, event_type="SIEM_FailedLogin",
                 user=username, source_ip=client_ip, host="mini-siem",
                 message=f"Failed login attempt for '{username}' against the SIEM's own web login.",
             )
         flash("Invalid username or password.", "error")
-    return render_template("login.html")
+    return _login_page()
 
 
 @app.route("/logout")
 def logout():
-    session.clear()
+    auth.end_session()
     return redirect(url_for("login"))
 
 
 @app.context_processor
 def inject_user():
-    """Makes the logged-in user available in every template automatically."""
-    return {"current_username": session.get("username"), "current_role": session.get("role")}
+    """Makes the logged-in user, and the nonce of the page's own scripts,
+    available in every template automatically."""
+    g.setdefault("csp_nonce", secrets.token_urlsafe(16))
+    return {"current_username": session.get("username"), "current_role": session.get("role"),
+            "csp_nonce": g.csp_nonce}
 
 
 # ---------------------------------------------------------------------
@@ -282,6 +350,13 @@ def api_create_user():
     if not username or not password:
         flash("Username and password are required.", "error")
         return redirect(url_for("users_page"))
+    problem = auth.password_problem(password)
+    if problem:
+        flash(problem, "error")
+        return redirect(url_for("users_page"))
+    if len(username) > auth.MAX_USERNAME_LENGTH:
+        flash(f"Usernames can have {auth.MAX_USERNAME_LENGTH} characters at most.", "error")
+        return redirect(url_for("users_page"))
     if db.get_user_by_username(username):
         flash(f"User '{username}' already exists.", "error")
         return redirect(url_for("users_page"))
@@ -304,14 +379,16 @@ def api_delete_user(user_id):
 @app.route("/users/<int:user_id>/reset-password", methods=["POST"])
 @auth.role_required("Admin")
 def api_reset_user_password(user_id):
-    """Admin can set a new password for ANY user, including their own -
-    this is the actual way to change the default admin/admin123 login,
-    since an admin can't delete their own account to recreate it."""
+    """Admin can set a new password for ANY user, including their own."""
     new_password = request.form.get("new_password", "")
-    if len(new_password) < 4:
-        flash("Password must be at least 4 characters.", "error")
+    user = db.get_user_by_id(user_id)
+    problem = auth.password_problem(new_password) if user else "That user no longer exists."
+    if problem:
+        flash(problem, "error")
         return redirect(url_for("users_page"))
-    db.update_user_password(user_id, generate_password_hash(new_password))
+    auth.set_password(user, new_password)
+    if user_id == session["user_id"]:
+        auth.start_session(db.get_user_by_id(user_id))   # everyone else holding it is signed out
     flash("Password updated.", "ok")
     return redirect(url_for("users_page"))
 
@@ -327,14 +404,24 @@ def account_page():
         confirm_password = request.form.get("confirm_password", "")
 
         user = db.get_user_by_id(session["user_id"])
-        if not auth.verify_login(user["username"], current_password):
-            flash("Current password is incorrect.", "error")
-        elif len(new_password) < 4:
-            flash("New password must be at least 4 characters.", "error")
+        problem = auth.password_problem(new_password)
+        # Within the same limits as the login: somebody at an unlocked
+        # browser should not get to guess the password here instead.
+        _, refused = auth.attempt_login(user["username"], current_password, request.remote_addr or "")
+        if PUBLIC_DEMO and user["username"] == "demo":
+            # Every visitor signs in with it: one of them must not be able
+            # to lock out the others.
+            flash("The shared demo password can't be changed.", "error")
+        elif refused:
+            flash("Current password is incorrect." if refused == "wrong" else
+                  "Too many failed attempts. Try again in a few minutes.", "error")
+        elif problem:
+            flash(problem, "error")
         elif new_password != confirm_password:
             flash("New password and confirmation don't match.", "error")
         else:
-            db.update_user_password(user["id"], generate_password_hash(new_password))
+            auth.set_password(user, new_password)
+            auth.start_session(db.get_user_by_id(user["id"]))   # signs out every other session
             flash("Password changed successfully.", "ok")
     return render_template("account.html")
 
@@ -349,33 +436,55 @@ def api_stats():
     return jsonify(db.get_stats())
 
 
-def _filters_from_request():
-    """Shared query-param parsing for both /api/logs and /api/alerts."""
+def _int_arg(name, default, low, high):
+    """A number from the query string, kept within its limits. Both ends
+    matter: SQLite reads a negative LIMIT as "no limit"."""
+    try:
+        value = int(request.args.get(name, default))
+    except ValueError:
+        abort(make_response(jsonify({"error": f"{name} must be a whole number"}), 400))
+    return max(low, min(value, high))
+
+
+def _find_logs(limit, offset):
+    """The filters shared by /api/logs and its export."""
     args = request.args
-    return {
-        "search": args.get("search") or None,
-        "date_from": args.get("date_from") or None,
-        "date_to": args.get("date_to") or None,
-        "limit": min(int(args.get("limit", 25)), 500),   # cap so a bad request can't pull the whole DB
-        "offset": int(args.get("offset", 0)),
-    }
+    return db.search_logs(
+        source=args.get("source") or None,
+        event_type=args.get("event_type") or None,
+        host=args.get("host") or None,
+        user=args.get("user") or None,
+        source_ip=args.get("source_ip") or None,
+        search=args.get("search") or None,
+        date_from=args.get("date_from") or None,
+        date_to=args.get("date_to") or None,
+        query=args.get("q") or None,
+        limit=limit, offset=offset,
+    )
+
+
+def _find_alerts(limit, offset):
+    """The filters shared by /api/alerts and its export."""
+    args = request.args
+    return db.search_alerts(
+        severity=args.get("severity") or None,
+        status=args.get("status") or None,
+        mitre_id=args.get("mitre_id") or None,
+        related_user=args.get("related_user") or None,
+        related_ip=args.get("related_ip") or None,
+        search=args.get("search") or None,
+        date_from=args.get("date_from") or None,
+        date_to=args.get("date_to") or None,
+        query=args.get("q") or None,
+        limit=limit, offset=offset,
+    )
 
 
 @app.route("/api/logs")
 @auth.login_required
 def api_logs():
-    f = _filters_from_request()
     try:
-        rows, total = db.search_logs(
-            source=request.args.get("source") or None,
-            event_type=request.args.get("event_type") or None,
-            host=request.args.get("host") or None,
-            user=request.args.get("user") or None,
-            source_ip=request.args.get("source_ip") or None,
-            search=f["search"], date_from=f["date_from"], date_to=f["date_to"],
-            query=request.args.get("q") or None,
-            limit=f["limit"], offset=f["offset"],
-        )
+        rows, total = _find_logs(_int_arg("limit", 25, 0, 500), _int_arg("offset", 0, 0, 10 ** 9))
     except query_lang.QueryError as e:
         return jsonify({"error": str(e)}), 400
     return jsonify({"logs": rows, "total": total})
@@ -384,18 +493,8 @@ def api_logs():
 @app.route("/api/alerts")
 @auth.login_required
 def api_alerts():
-    f = _filters_from_request()
     try:
-        rows, total = db.search_alerts(
-            severity=request.args.get("severity") or None,
-            status=request.args.get("status") or None,
-            mitre_id=request.args.get("mitre_id") or None,
-            related_user=request.args.get("related_user") or None,
-            related_ip=request.args.get("related_ip") or None,
-            search=f["search"], date_from=f["date_from"], date_to=f["date_to"],
-            query=request.args.get("q") or None,
-            limit=f["limit"], offset=f["offset"],
-        )
+        rows, total = _find_alerts(_int_arg("limit", 25, 0, 500), _int_arg("offset", 0, 0, 10 ** 9))
     except query_lang.QueryError as e:
         return jsonify({"error": str(e)}), 400
     return jsonify({"alerts": rows, "total": total})
@@ -413,61 +512,58 @@ def api_update_alert_status(alert_id):
     return jsonify({"ok": True, "id": alert_id, "status": status})
 
 
+# An export leaves the app, so it is not paged - but it is not endless
+# either. When it was cut, the file name says so.
+EXPORT_LIMIT = 10000
+
+# Excel runs a cell that starts with one of these as a formula, and most
+# cells hold text an attacker can write into a log. After a ";" too: that is
+# the column separator in half of Europe.
+_FORMULA_START = re.compile(r"(^|;)(?=[=+@\t\r]|-.)")
+
+
+def _csv_download(name, columns, rows, total):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(columns)
+    for row in rows:
+        writer.writerow([_FORMULA_START.sub(r"\1'", v) if isinstance(v, str) else v
+                         for v in (row[c] for c in columns)])
+    if total > len(rows):
+        name += f"_newest_{len(rows)}_of_{total}"
+    return Response(
+        buf.getvalue(), mimetype="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={name}.csv"},
+    )
+
+
 @app.route("/api/alerts/export.csv")
 @auth.login_required
 def api_export_alerts_csv():
     """Exports alerts matching the current filters as a CSV download -
-    same filter params as /api/alerts, but returns everything that
-    matches (no pagination) since it's meant to leave the app."""
-    rows, _ = db.search_alerts(
-        severity=request.args.get("severity") or None,
-        status=request.args.get("status") or None,
-        mitre_id=request.args.get("mitre_id") or None,
-        related_user=request.args.get("related_user") or None,
-        related_ip=request.args.get("related_ip") or None,
-        search=request.args.get("search") or None,
-        date_from=request.args.get("date_from") or None,
-        date_to=request.args.get("date_to") or None,
-        limit=10000, offset=0,
-    )
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(["timestamp", "severity", "status", "rule_name", "description",
-                      "related_user", "related_ip", "mitre_id", "mitre_technique"])
-    for a in rows:
-        writer.writerow([a["timestamp"], a["severity"], a["status"], a["rule_name"],
-                          a["description"], a["related_user"], a["related_ip"],
-                          a["mitre_id"], a["mitre_technique"]])
-    return Response(
-        buf.getvalue(), mimetype="text/csv",
-        headers={"Content-Disposition": "attachment; filename=alerts_export.csv"},
-    )
+    same filter params as /api/alerts, but without the pages."""
+    try:
+        rows, total = _find_alerts(EXPORT_LIMIT, 0)
+    except query_lang.QueryError as e:
+        return jsonify({"error": str(e)}), 400
+    return _csv_download("alerts_export", [
+        "timestamp", "severity", "status", "rule_name", "description",
+        "related_user", "related_ip", "mitre_id", "mitre_technique"], rows, total)
 
 
 @app.route("/api/logs/export.csv")
 @auth.login_required
 def api_export_logs_csv():
-    rows, _ = db.search_logs(
-        source=request.args.get("source") or None,
-        event_type=request.args.get("event_type") or None,
-        host=request.args.get("host") or None,
-        user=request.args.get("user") or None,
-        source_ip=request.args.get("source_ip") or None,
-        search=request.args.get("search") or None,
-        date_from=request.args.get("date_from") or None,
-        date_to=request.args.get("date_to") or None,
-        limit=10000, offset=0,
-    )
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(["timestamp", "source", "event_id", "event_type", "user", "source_ip", "host", "message"])
-    for l in rows:
-        writer.writerow([l["timestamp"], l["source"], l["event_id"], l["event_type"],
-                          l["user"], l["source_ip"], l["host"], l["message"]])
-    return Response(
-        buf.getvalue(), mimetype="text/csv",
-        headers={"Content-Disposition": "attachment; filename=logs_export.csv"},
-    )
+    try:
+        rows, total = _find_logs(EXPORT_LIMIT, 0)
+    except query_lang.QueryError as e:
+        return jsonify({"error": str(e)}), 400
+    return _csv_download("logs_export", [
+        "timestamp", "source", "event_id", "event_type", "user", "source_ip", "host", "message"], rows, total)
+
+
+# Building one reads every alert of the period into memory.
+_report_lock = threading.Lock()
 
 
 @app.route("/api/report/<period>")
@@ -477,23 +573,16 @@ def api_report(period):
     /api/report/daily or /api/report/weekly"""
     if period not in ("daily", "weekly"):
         abort(404)
-    filepath = report.build_report(period)
-    return send_file(filepath, as_attachment=True, download_name=os.path.basename(filepath))
-
-
-@app.route("/api/ai-summary")
-@auth.role_required("Analyst")
-def api_ai_summary():
-    """On-demand AI incident summary over a time window (default: last 24h).
-    Gated at Analyst role or above since each call costs real API usage -
-    Viewers can see summaries already generated but not spend the quota
-    generating new ones. Requires ANTHROPIC_API_KEY to be set - see
-    ai_summary.py for setup."""
-    hours = int(request.args.get("hours", 24))
-    since = (datetime.utcnow() - timedelta(hours=hours)).isoformat()
-    alerts, _ = db.search_alerts(date_from=since, limit=200)
-    result = ai_summary.summarize(alerts)
-    return jsonify(result)
+    if not _report_lock.acquire(blocking=False):
+        return jsonify({"error": "A report is being built already. Try again in a moment."}), 429
+    try:
+        filepath = report.build_report(period)
+        with open(filepath, "rb") as f:   # before the next build of this minute replaces it
+            pdf = io.BytesIO(f.read())
+    finally:
+        _report_lock.release()
+    return send_file(pdf, mimetype="application/pdf", as_attachment=True,
+                     download_name=os.path.basename(filepath))
 
 
 # ---------------------------------------------------------------------
@@ -565,7 +654,7 @@ def api_update_asset(hostname):
 @app.route("/api/risk")
 @auth.login_required
 def api_risk():
-    days = int(request.args.get("days", 7))
+    days = _int_arg("days", 7, 1, 3650)
     return jsonify(db.get_risk_scores(days=days))
 
 
@@ -620,14 +709,16 @@ def start_report_scheduler():
             today = now.date()
             if now.hour == 0 and now.minute == 5 and last_daily_date != today:
                 try:
-                    path = report.build_report("daily")
+                    with _report_lock:
+                        path = report.build_report("daily")
                     print(f"[SCHEDULER] Auto-generated daily report: {path}")
                 except Exception as e:
                     print(f"[SCHEDULER] Daily report failed: {e}")
                 last_daily_date = today
             if now.weekday() == 0 and now.hour == 0 and now.minute == 10 and last_weekly_date != today:
                 try:
-                    path = report.build_report("weekly")
+                    with _report_lock:
+                        path = report.build_report("weekly")
                     print(f"[SCHEDULER] Auto-generated weekly report: {path}")
                 except Exception as e:
                     print(f"[SCHEDULER] Weekly report failed: {e}")
@@ -655,10 +746,12 @@ if __name__ == "__main__":
     syslog_listener.start_syslog_listener_thread()
 
     print(f"Mini SIEM running in '{mode}' mode.")
-    print("Dashboard: http://127.0.0.1:5000")
-    print("On-demand reports: http://127.0.0.1:5000/api/report/daily  or  /weekly")
+    port = int(os.environ.get("SIEM_PORT", "5000"))
+    print(f"Dashboard: http://127.0.0.1:{port}")
+    print(f"On-demand reports: http://127.0.0.1:{port}/api/report/daily  or  /weekly")
     # host="0.0.0.0" is required for VMs/other machines to reach this at
     # all - the default (127.0.0.1) only accepts connections from this
     # same machine, which silently blocks every forwarder and remote
-    # dashboard access regardless of firewall rules.
-    app.run(debug=False, host="0.0.0.0", port=5000)
+    # dashboard access regardless of firewall rules. SIEM_HOST=127.0.0.1
+    # keeps it to this machine, as in launcher.py.
+    app.run(debug=False, host=os.environ.get("SIEM_HOST", "0.0.0.0"), port=port)

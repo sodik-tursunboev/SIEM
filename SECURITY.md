@@ -22,6 +22,13 @@ genuinely believed was implemented, and was not.
 
 ---
 
+**Update:** a second review went back over the items marked *Pass* and
+tried to break them. Several did not hold. They are listed under
+"Second review" below; the tables that follow are the first review as
+it was recorded.
+
+---
+
 ## Summary
 
 | Result | Count |
@@ -47,7 +54,7 @@ genuinely believed was implemented, and was not.
 | 7 | Lock record access | **Pass** | Three-tier RBAC; all routes enumerated and confirmed |
 | 8 | Block field tampering | **Pass** | Explicit field whitelist before database write |
 | 9 | Secure session cookies | **Pass** | `HttpOnly`, `SameSite=Lax`, env-gated `Secure`, 8h lifetime |
-| 10 | Hash passwords | **Pass** | werkzeug PBKDF2; no reversible storage |
+| 10 | Hash passwords | **Pass** | werkzeug scrypt (its default); no reversible storage |
 | 11 | Rate limit login | **Finding** | Lockout present, rate limiting absent — see F-01 |
 | 12 | Add bot protection | **N/A** | No public registration or unauthenticated write surface |
 | 13 | Parameterize queries | **Pass** | All values bound; dynamic SQL builds structure only |
@@ -149,8 +156,9 @@ attack is visible.
 
 ## F-02 — Git history not verified
 
-**Severity:** Medium — unresolved pending verification
-**Status:** Open, requires action on the development host
+**Severity:** Medium
+**Status:** Closed — the check below returns nothing across all commits,
+so neither key file nor the database was ever committed
 **Item:** 2
 
 ### The mistake
@@ -247,7 +255,9 @@ locked to self — and the client-side escaping layer is the actual
 primary XSS control here regardless.
 
 The correct fix is per-request nonces across all eighteen templates.
-Outstanding.
+Done in the second review: `script-src` is now `'self'` plus a nonce per
+response, and no template carries an inline event handler any more.
+`style-src` keeps `'unsafe-inline'` for the style attributes.
 
 ---
 
@@ -278,15 +288,17 @@ Every page builds table rows from template literals inserted via
 `innerHTML`, with values sourced from log messages, case notes and rule
 descriptions — all attacker-influenceable.
 
-`escapeHtml()` covers the general case. A separate `escapeJsAttr()`
-exists for values inside inline event handlers, because HTML-entity
-escaping is insufficient there: the browser HTML-decodes an attribute
-value before the JavaScript engine parses it, so an escaped quote
-becomes a literal quote by the time it reaches the parser, reopening the
-string breakout the escaping was meant to prevent.
+`escapeHtml()` covers the general case. Values inside inline event
+handlers needed a second function, `escapeJsAttr()`, because the browser
+HTML-decodes an attribute before the JavaScript engine parses it, so an
+escaped quote becomes a literal quote again.
 
-That distinction is a common source of stored XSS in applications that
-believe they escape correctly.
+This is where the first review was wrong. It described that trap and
+missed that the function fell into it: `&` was not escaped, so a value
+that already contained `&#39;` decoded into the quote it was guarding
+against. The host name on the asset page comes from syslog, which needs
+no login. There are no inline handlers left for such a value to break
+out of — see "Second review".
 
 ### Response field selection — item 17
 
@@ -322,12 +334,38 @@ selection time.
 
 ---
 
+## Second review
+
+Each of these is covered by a regression test in `tests/test_web_*.py`
+that failed before the fix.
+
+| Item | What the first review recorded | What was true |
+|---|---|---|
+| 6 | Session server-validated | The role and user id were read from the cookie alone. A deleted or demoted user kept their rights, and neither a password reset nor a logout ended a session. |
+| 6 | — | The first start created `admin` / `admin123` on every network address and the login page announced it. The password is now random. |
+| 1 | Keys kept out of the source | The session signing key was readable by every local user on Linux. |
+| 9 | `SameSite=Lax` against CSRF | A site has no port, so any other web app on the same machine could post with the user's cookie. The `Origin` header is checked now. |
+| 11 | Remediated in F-01 | Parallel requests all passed the count before the first failure was written, and refused attempts kept the lock closed for as long as anybody kept trying. |
+| 14 | Typed casts | `limit=-1` passed the cap of 500 and returned the whole table. |
+| 15 | `escapeHtml()` + `escapeJsAttr()` | See "Client-side escaping" above. |
+| — | Not on the checklist | Open redirect through `next` after login; spreadsheet formulas in the CSV export; an export that ignored the query shown on the page. |
+
+### Accepted
+
+- Five wrong passwords still lock a user name for addresses that user has
+  never signed in from. An address they have used before only answers for
+  its own failures.
+- A cookie copied before a logout works again if the server restarts
+  within the session's eight hours; ended sessions are kept in memory.
+- Traffic is plain HTTP unless a TLS proxy is put in front, and that
+  includes the session cookie and the forwarder key.
+
+---
+
 ## Outstanding
 
 | Item | Action | Owner |
 |---|---|---|
-| F-02 | Run git history check; rotate and purge if positive | Development host |
-| CSP | Per-request nonces across 18 templates | Backlog |
 | F-03 | Revisit if deployment model changes | Conditional |
 
 ---

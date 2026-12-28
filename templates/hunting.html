@@ -4,8 +4,6 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Mini SIEM — Threat Hunting</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
 <style>
@@ -21,7 +19,7 @@
   }
   .query-chip .chip-del:hover { color:var(--accent); }
 </style>
-<script>(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
+<script nonce="{{ csp_nonce }}">(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
 </head>
 <body>
 {% include '_nav.html' %}
@@ -38,7 +36,7 @@
       <div style="margin-top:8px; display:flex; gap:6px; align-items:center;">
         <input type="text" id="save-query-name" placeholder="Name this query to save it..."
                style="background:var(--ink); border:1px solid var(--border); color:var(--text); font-family:var(--mono); font-size:11.5px; padding:6px 9px; border-radius:var(--radius); width:220px;">
-        <button class="btn" onclick="saveCurrentQuery()">Save current query</button>
+        <button class="btn" data-click="saveCurrentQuery">Save current query</button>
         <span id="save-query-msg" style="display:none; font-family:var(--mono); font-size:11px;"></span>
       </div>
       {% endif %}
@@ -49,7 +47,7 @@
       <div style="display:flex; gap:8px; align-items:flex-start;">
         <input type="text" id="f-query" placeholder='eventid:4625 AND username:Administrator   |   hostname:DC* OR hostname:WS01'
                style="flex:1; background:var(--ink); border:1px solid var(--border); color:var(--text); font-family:var(--mono); font-size:12.5px; padding:8px 10px; border-radius:var(--radius);">
-        <button class="btn btn-primary" onclick="resultsLimit=25; runHunt();">Run Query</button>
+        <button class="btn btn-primary" data-click="newHunt">Run Query</button>
       </div>
       <div id="query-error" style="display:none; color:var(--accent); font-family:var(--mono); font-size:11px; margin-top:6px;"></div>
       <div style="color:var(--text-dim); font-family:var(--mono); font-size:10.5px; margin-top:6px;">
@@ -77,21 +75,21 @@
       <input type="datetime-local" id="f-from">
       <label>To</label>
       <input type="datetime-local" id="f-to">
-      <button class="btn btn-primary" onclick="resultsLimit=25; runHunt();">Search</button>
-      <button class="btn btn-reset" onclick="resetHunt();">Reset</button>
+      <button class="btn btn-primary" data-click="newHunt">Search</button>
+      <button class="btn btn-reset" data-click="resetHunt">Reset</button>
       <a class="btn" id="export-link" href="#">EXPORT CSV</a>
     </div>
 
     <div class="table-wrap" id="results-table"></div>
     <div class="load-more-wrap" id="load-more" style="display:none;">
-      <button class="btn" onclick="resultsLimit += 50; runHunt();">Load more</button>
+      <button class="btn" data-click="moreResults">Load more</button>
     </div>
   </div>
 
 </main>
 <footer>Mini SIEM · Threat Hunting</footer>
 
-<script>
+<script nonce="{{ csp_nonce }}">
 let resultsLimit = 25;
 
 function localInputToUtcIso(value){ if (!value) return ''; return new Date(value).toISOString(); }
@@ -175,11 +173,10 @@ async function loadSavedQueries(){
   const canEdit = {{ 'true' if current_role in ('Analyst', 'Admin') else 'false' }};
 
   container.innerHTML = queries.map(q => {
-    const escaped = q.query_text.replace(/'/g, "\\'").replace(/"/g, '&quot;');
     const delBtn = (canEdit && !q.is_builtin)
-      ? `<span class="chip-del" onclick="event.stopPropagation(); deleteSavedQuery(${q.id});" title="Delete">&times;</span>`
+      ? `<span class="chip-del" data-click="deleteSavedQuery" data-arg="${q.id}" title="Delete">&times;</span>`
       : '';
-    return `<span class="query-chip" onclick="runSavedQuery('${escaped}')" title="${escapeHtml(q.query_text)}">${escapeHtml(q.name)}${delBtn}</span>`;
+    return `<span class="query-chip" data-click="runSavedQuery" data-arg="${escapeHtml(q.query_text)}" title="${escapeHtml(q.query_text)}">${escapeHtml(q.name)}${delBtn}</span>`;
   }).join('');
 }
 
@@ -216,6 +213,14 @@ async function deleteSavedQuery(id){
   await fetch(`/api/saved-queries/${id}/delete`, {method: 'POST'});
   await loadSavedQueries();
 }
+
+onEvent('click', {
+  resetHunt, saveCurrentQuery,
+  newHunt: () => { resultsLimit = 25; runHunt(); },
+  moreResults: () => { resultsLimit += 50; runHunt(); },
+  runSavedQuery: el => runSavedQuery(el.dataset.arg),
+  deleteSavedQuery: el => deleteSavedQuery(el.dataset.arg),
+});
 
 loadSavedQueries();
 runHunt();

@@ -99,7 +99,10 @@ def main():
 
     from waitress import serve
     try:
-        serve(app_module.app, host=HOST, port=PORT, threads=8)
+        # waitress stores the whole body before the app sees the request, so
+        # the app's own limit comes too late here (the default is 1 GB).
+        serve(app_module.app, host=HOST, port=PORT, threads=8,
+              max_request_body_size=paths.MAX_REQUEST_BYTES)
     except KeyboardInterrupt:
         print("\n[LAUNCHER] Shutting down.")
 

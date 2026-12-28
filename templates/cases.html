@@ -4,11 +4,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Mini SIEM — Cases</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
-<script>(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
+<script nonce="{{ csp_nonce }}">(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
 <style>
   .status-pill.status-Open { background:rgba(76,141,255,.13); color:var(--info); border:1px solid rgba(76,141,255,.35); }
   .status-pill.status-In-Progress { background:rgba(255,165,61,.13); color:var(--warn); border:1px solid rgba(255,165,61,.35); }
@@ -42,7 +40,7 @@
           <option value="">Unassigned</option>
         </select>
       </div>
-      <button class="btn btn-primary" onclick="createCase()">Create Case</button>
+      <button class="btn btn-primary" data-click="createCase">Create Case</button>
     </div>
     <div style="margin-top:8px;">
       <label class="field-label">Description (optional)</label>
@@ -56,20 +54,20 @@
     <div class="panel-title">Cases <span class="count" id="case-count"></span></div>
     <div class="filterbar">
       <label>Status</label>
-      <select id="f-status" onchange="loadCases()">
+      <select id="f-status" data-change="loadCases">
         <option value="">All</option>
         <option>Open</option><option>In Progress</option><option>Resolved</option><option>Closed</option>
       </select>
       <label>Priority</label>
-      <select id="f-priority" onchange="loadCases()">
+      <select id="f-priority" data-change="loadCases">
         <option value="">All</option>
         <option>Low</option><option>Medium</option><option>High</option><option>Critical</option>
       </select>
       <label>Assigned</label>
-      <select id="f-assigned" onchange="loadCases()">
+      <select id="f-assigned" data-change="loadCases">
         <option value="">All</option>
       </select>
-      <button class="btn btn-reset" onclick="resetFilters()">Reset</button>
+      <button class="btn btn-reset" data-click="resetFilters">Reset</button>
     </div>
     <div class="table-wrap" id="cases-table"></div>
   </div>
@@ -77,7 +75,7 @@
 </main>
 <footer>Mini SIEM · Case Management</footer>
 
-<script>
+<script nonce="{{ csp_nonce }}">
 function fmtTime(iso){
   if (!iso) return '-';
   const d = new Date(iso + 'Z');
@@ -162,6 +160,9 @@ async function loadCases(){
   html += '</tbody></table>';
   container.innerHTML = html;
 }
+
+onEvent('click', {createCase, resetFilters});
+onEvent('change', {loadCases});
 
 loadAssignableUsers();
 loadCases();
