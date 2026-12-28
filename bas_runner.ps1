@@ -49,9 +49,14 @@
     powershell -ExecutionPolicy Bypass -File bas_runner.ps1
 #>
 
+param([switch]$Yes)   # skip the question below, for unattended lab runs
+
 $SiemUrl = $env:SIEM_URL
 $IngestKey = $env:SIEM_INGEST_KEY
-$Hostname = $env:COMPUTERNAME
+# Not COMPUTERNAME: that is upper case and cut to 15 characters, while the
+# forwarder reports the DNS host name. Scoring compares the two exactly, so a
+# host called "Server2022" would have every detection counted as Missed.
+$Hostname = [System.Net.Dns]::GetHostName()
 
 # Scoped to this process only - resets the moment this window closes, no
 # permanent system change. Needed because Import-Module below (and some
@@ -106,7 +111,7 @@ function Report-TestStart {
     try {
         $resp = Invoke-RestMethod -Uri "$SiemUrl/api/bas/test-run/start" -Method Post `
             -Headers @{"X-SIEM-Key" = $IngestKey} -ContentType "application/json" -Body $body
-        return $resp.run_id
+        return [int]$resp.run_id
     } catch {
         Write-Host "  [ERROR] Could not report test start to SIEM: $_" -ForegroundColor Red
         return $null
@@ -131,6 +136,16 @@ function Report-TestEnd {
     }
 }
 
+# These are real attacks: they delete shadow copies, clear event logs, create
+# accounts and services. Make sure this window is on the lab VM.
+if (-not $Yes) {
+    Write-Host "About to run $($TestPlan.Count) REAL attack techniques on '$Hostname'. Only do this on a disposable lab VM." -ForegroundColor Yellow
+    if ((Read-Host "Type the name of this machine to continue") -ne $Hostname) {
+        Write-Host "Cancelled, nothing was run." -ForegroundColor Yellow
+        exit 1
+    }
+}
+
 Write-Host "Sentinel BAS runner starting on $Hostname - $($TestPlan.Count) techniques queued." -ForegroundColor Cyan
 Write-Host "Reporting to $SiemUrl`n"
 
@@ -144,34 +159,38 @@ foreach ($test in $TestPlan) {
     }
 
     try {
-        # -GetPrereqs installs anything the test needs first (files, tools)
-        # that isn't already present - safe to run every time, it's a no-op
-        # if prerequisites are already satisfied.
-        if ($test.TestNumbers) {
-            Invoke-AtomicTest $test.TechniqueId -TestNumbers $test.TestNumbers -GetPrereqs -ErrorAction SilentlyContinue
-            Invoke-AtomicTest $test.TechniqueId -TestNumbers $test.TestNumbers
-        } else {
-            Write-Host "  [NOTE] Running ALL sub-tests for this technique - some may fail if they need tools this VM can't download (no internet). That's expected, not a SIEM bug. If this technique ends up Missed, check the console output above for which sub-test actually succeeded (Exit code: 0), then add a TestNumbers value for it in `$TestPlan." -ForegroundColor DarkGray
-            Invoke-AtomicTest $test.TechniqueId -GetPrereqs -ErrorAction SilentlyContinue
-            Invoke-AtomicTest $test.TechniqueId
+        try {
+            # -GetPrereqs installs anything the test needs first (files, tools)
+            # that isn't already present - safe to run every time, it's a no-op
+            # if prerequisites are already satisfied.
+            if ($test.TestNumbers) {
+                Invoke-AtomicTest $test.TechniqueId -TestNumbers $test.TestNumbers -GetPrereqs -ErrorAction SilentlyContinue
+                Invoke-AtomicTest $test.TechniqueId -TestNumbers $test.TestNumbers
+            } else {
+                Write-Host "  [NOTE] Running ALL sub-tests for this technique - some may fail if they need tools this VM can't download (no internet). That's expected, not a SIEM bug. If this technique ends up Missed, check the console output above for which sub-test actually succeeded (Exit code: 0), then add a TestNumbers value for it in `$TestPlan." -ForegroundColor DarkGray
+                Invoke-AtomicTest $test.TechniqueId -GetPrereqs -ErrorAction SilentlyContinue
+                Invoke-AtomicTest $test.TechniqueId
+            }
+        } catch {
+            Write-Host "  [WARNING] Invoke-AtomicTest raised an error - the technique may not exist in your atomics library, or may need manual input: $_" -ForegroundColor Yellow
         }
-    } catch {
-        Write-Host "  [WARNING] Invoke-AtomicTest raised an error - the technique may not exist in your atomics library, or may need manual input: $_" -ForegroundColor Yellow
+
+        Start-Sleep -Seconds 5   # give the log pipeline a moment to actually ingest and evaluate before scoring
+        Report-TestEnd -RunId $runId
+
+    } finally {
+        # Best-effort cleanup so the lab doesn't accumulate leftover artifacts
+        # across runs, also when the run is stopped with Ctrl+C half way - some
+        # atomic tests don't define a cleanup step, which is fine, this just
+        # silently does nothing for those.
+        try {
+            if ($test.TestNumbers) {
+                Invoke-AtomicTest $test.TechniqueId -TestNumbers $test.TestNumbers -Cleanup -ErrorAction SilentlyContinue
+            } else {
+                Invoke-AtomicTest $test.TechniqueId -Cleanup -ErrorAction SilentlyContinue
+            }
+        } catch {}
     }
-
-    Start-Sleep -Seconds 5   # give the log pipeline a moment to actually ingest and evaluate before scoring
-    Report-TestEnd -RunId $runId
-
-    # Best-effort cleanup so the lab doesn't accumulate leftover artifacts
-    # across runs - some atomic tests don't define a cleanup step, which
-    # is fine, this just silently does nothing for those.
-    try {
-        if ($test.TestNumbers) {
-            Invoke-AtomicTest $test.TechniqueId -TestNumbers $test.TestNumbers -Cleanup -ErrorAction SilentlyContinue
-        } else {
-            Invoke-AtomicTest $test.TechniqueId -Cleanup -ErrorAction SilentlyContinue
-        }
-    } catch {}
 
     Write-Host ""
     Start-Sleep -Seconds 3

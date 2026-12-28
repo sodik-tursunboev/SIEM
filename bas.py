@@ -16,6 +16,8 @@ lives in database.py so it's testable without spinning up Flask at all,
 which is how it actually got tested during development.
 """
 
+import hmac
+
 from flask import Blueprint, jsonify, render_template, request
 
 import auth
@@ -29,7 +31,8 @@ def _check_ingest_key(req) -> bool:
     """Same shared secret the log forwarder uses - the BAS runner script
     is calling in from the same untrusted remote VM, so it needs the
     same authentication, not session-cookie auth."""
-    return req.headers.get("X-SIEM-Key") == ingest.INGEST_KEY
+    sent, expected = req.headers.get("X-SIEM-Key") or "", ingest.INGEST_KEY or ""
+    return bool(expected) and hmac.compare_digest(sent.encode(), expected.encode())
 
 
 @bp.route("/bas")
@@ -48,6 +51,10 @@ def api_start_test_run():
         return jsonify({"error": "Invalid or missing X-SIEM-Key header."}), 401
 
     data = request.get_json(silent=True) or {}
+    fields = ("technique_id", "technique_name", "atomic_test_name", "atomic_test_guid", "host")
+    if not isinstance(data, dict) or any(
+            not isinstance(data.get(f) or "", str) or len(data.get(f) or "") > 300 for f in fields):
+        return jsonify({"error": "Expected a JSON object of short text fields."}), 400
     required = ["technique_id", "atomic_test_name", "host"]
     missing = [f for f in required if not data.get(f)]
     if missing:
@@ -68,6 +75,13 @@ def api_end_test_run(run_id):
     if not _check_ingest_key(request):
         return jsonify({"error": "Invalid or missing X-SIEM-Key header."}), 401
 
+    run = db.score_bas_test_run(run_id)
+    if "error" in run:
+        return jsonify({"error": run["error"]}), 404
+    if run["status"] != "Running":
+        # Ending a run again would restart its scoring window, so a finished
+        # "Missed" could become "Detected" thanks to some later alert.
+        return jsonify({"ok": True, "run": run})
     db.end_bas_test_run(run_id)
     # First scoring pass happens immediately - catches fast detections
     # right away. Delayed detections and finalized misses need the
