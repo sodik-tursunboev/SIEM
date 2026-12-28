@@ -20,6 +20,8 @@ import random
 import re
 import os
 import platform
+import sqlite3
+import sys
 from datetime import datetime
 
 import database as db
@@ -36,6 +38,24 @@ if IS_WINDOWS:
         IS_WINDOWS = False  # pywin32 not installed, fall back to demo mode
 
 
+def say(text):
+    """print() for text that contains event data. Whoever caused the event
+    chose part of it, so control characters (terminal escape sequences) are
+    shown escaped, and a character the console can't display is replaced: a
+    plain print() raises on it, which would end the collector."""
+    text = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text)
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(text.encode(encoding, "replace").decode(encoding))
+
+
+def _storable(value):
+    """SQLite refuses half a surrogate pair, and its text functions stop
+    reading at a NUL, which would hide the rest from every search."""
+    if not isinstance(value, str):
+        return value
+    return value.encode("utf-8", "backslashreplace").decode("utf-8").replace("\x00", "\\x00")
+
+
 def save_event(source, event_id, event_type, user, source_ip, host, message, timestamp=None):
     """Insert a log, then immediately run detection rules against it.
     timestamp can be overridden (ISO string) to backdate demo events when
@@ -50,9 +70,16 @@ def save_event(source, event_id, event_type, user, source_ip, host, message, tim
         "host": host,
         "message": message,
     }
+    entry = {name: _storable(value) for name, value in entry.items()}
     log_id = db.insert_log(entry)
     entry["id"] = log_id
-    triggered_alerts = rules.evaluate(entry)
+    try:
+        triggered_alerts = rules.evaluate(entry)
+    except Exception as e:
+        # The event is stored. Failing here would make the caller drop it or
+        # send it again, and would stop the collector on one odd event.
+        say(f"[DETECTION ERROR] Event {log_id} was stored but not fully checked by the rules: {e!r}")
+        triggered_alerts = []
     return entry, triggered_alerts
 
 
@@ -120,6 +147,12 @@ USER_INSERT_INDEX = {
 # names/regex can be adjusted to match what's actually coming through.
 
 SYSMON_LOG_CHANNEL = "Microsoft-Windows-Sysmon/Operational"
+
+# OpenEventLog() does not fail on a log it doesn't know: Windows documents that
+# it opens the Application log instead. Any user may write to that log, and an
+# event there with ID 8 would be reported as process injection, so the source
+# of each record is checked too.
+SYSMON_PROVIDER = "Microsoft-Windows-Sysmon"
 
 SYSMON_PROCESS_CREATE = 1
 SYSMON_NETWORK_CONNECT = 3
@@ -279,6 +312,26 @@ def _parse_event(event, log_type):
     }
 
 
+def _store_record(event, parse, label):
+    """Parses and saves one raw record. A record that can't be read is reported
+    and skipped, so it can't hold up everything after it. A database error is
+    passed on instead: the caller stops there and reads the record again on
+    the next poll."""
+    try:
+        parsed = parse(event)
+        if parsed is None:
+            return
+        entry, alerts = save_event(**parsed)
+    except sqlite3.OperationalError:
+        raise
+    except Exception as e:
+        say(f"[COLLECTOR] Skipped {label} record {event.RecordNumber}, could not read it: {e!r}")
+        return
+    say(f"[LOG:{label}] {entry['event_type']} user={entry['user']}")
+    for a in alerts:
+        say(f"   -> ALERT [{a['severity']}] {a['rule_name']}: {a['description']}")
+
+
 def _init_log_state(server, log_type):
     """Find where a log currently ends, so we start watching from 'now'
     instead of replaying its entire historical backlog on first run."""
@@ -321,16 +374,11 @@ def _poll_log(server, log_type, last_record, flags):
             for event in events:
                 if event.RecordNumber <= last_record:
                     continue
+                if event.EventID & 0xFFFF in EVENT_TYPE_MAP:  # skip noise we don't have rules for
+                    _store_record(event, lambda e: _parse_event(e, log_type), log_type)
                 newest_seen = max(newest_seen, event.RecordNumber)
-
-                parsed = _parse_event(event, log_type)
-                if parsed["event_id"] not in EVENT_TYPE_MAP:
-                    continue  # skip noise we don't have rules for
-
-                entry, alerts = save_event(**parsed)
-                print(f"[LOG:{log_type}] {entry['event_type']} user={entry['user']}")
-                for a in alerts:
-                    print(f"   -> ALERT [{a['severity']}] {a['rule_name']}: {a['description']}")
+    except sqlite3.OperationalError as e:
+        print(f"[COLLECTOR] Could not store a '{log_type}' event, will retry: {e}")
     finally:
         win32evtlog.CloseEventLog(handle)
 
@@ -366,20 +414,11 @@ def _poll_sysmon_log(server, last_record, flags, debug=False):
             for event in events:
                 if event.RecordNumber <= last_record:
                     continue
+                if event.EventID & 0xFFFF in SYSMON_EVENT_IDS and event.SourceName == SYSMON_PROVIDER:
+                    _store_record(event, lambda e: _parse_sysmon_event(e, debug=debug), "Sysmon")
                 newest_seen = max(newest_seen, event.RecordNumber)
-
-                event_id = event.EventID & 0xFFFF
-                if event_id not in SYSMON_EVENT_IDS:
-                    continue
-
-                parsed = _parse_sysmon_event(event, debug=debug)
-                if parsed is None:
-                    continue
-
-                entry, alerts = save_event(**parsed)
-                print(f"[SYSMON] {entry['event_type']} user={entry['user']}")
-                for a in alerts:
-                    print(f"   -> ALERT [{a['severity']}] {a['rule_name']}: {a['description']}")
+    except sqlite3.OperationalError as e:
+        print(f"[COLLECTOR] Could not store a Sysmon event, will retry: {e}")
     finally:
         win32evtlog.CloseEventLog(handle)
 
@@ -414,7 +453,13 @@ def collect_windows_events(log_types=("Security", "System"), poll_seconds=10):
     # instead of forward toward new events - that was a bug, fixed since.)
     flags = win32evtlog.EVENTLOG_FORWARDS_READ | win32evtlog.EVENTLOG_SEQUENTIAL_READ
 
-    last_record = {lt: _init_log_state(server, lt) for lt in log_types}
+    last_record = {}
+    for lt in log_types:
+        try:
+            last_record[lt] = _init_log_state(server, lt)
+        except Exception as e:
+            print(f"[COLLECTOR] NOT collecting the '{lt}' log, it can't be opened: {e}")
+            print("[COLLECTOR] Reading the Security log needs Administrator: right-click, Run as administrator.")
 
     # Sysmon is optional - not every machine has it installed. Try to open
     # its channel once up front; if that fails, log it clearly and just
@@ -431,8 +476,11 @@ def collect_windows_events(log_types=("Security", "System"), poll_seconds=10):
               f"Native Windows auditing only will be used.")
 
     while True:
-        for lt in log_types:
-            last_record[lt] = _poll_log(server, lt, last_record[lt], flags)
+        for lt in last_record:
+            try:
+                last_record[lt] = _poll_log(server, lt, last_record[lt], flags)
+            except Exception as e:
+                print(f"[COLLECTOR] '{lt}' poll error (will retry next cycle): {e}")
         if sysmon_enabled:
             try:
                 sysmon_last_record = _poll_sysmon_log(
