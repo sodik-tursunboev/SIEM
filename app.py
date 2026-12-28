@@ -16,15 +16,17 @@ First login: username "admin" with the password printed at the first start
 """
 
 import os
+import re
 import csv
 import io
 import secrets
 import threading
 import time as time_module
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 from flask import (
     Flask, render_template, jsonify, send_file, abort, request, Response,
-    session, redirect, url_for, flash,
+    session, redirect, url_for, flash, make_response,
 )
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash
@@ -119,7 +121,31 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("SIEM_HTTPS") == "1",
     PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+    # Without it a request may be as large as the sender likes. Nothing this
+    # app accepts comes near (launcher.py gives waitress the same limit).
+    MAX_CONTENT_LENGTH=paths.MAX_REQUEST_BYTES,
 )
+
+
+@app.before_request
+def _refuse_other_sites():
+    """The rest of the CSRF defence. SameSite=Lax compares the site, and a
+    site has no port: a page of any other web app on this machine
+    (http://127.0.0.1:8080) counts as ours, and approving a SOAR action or
+    creating a user takes nothing but a plain form. Browsers send Origin
+    with every POST. Forwarders and scripts send none, and no cookie."""
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return
+    origin = request.headers.get("Origin")
+    if origin is not None and urlsplit(origin).netloc != request.host:
+        return jsonify({"error": "request came from another site"}), 403
+
+
+@app.before_request
+def _no_forwarder_key_in_the_demo():
+    """The BAS runner's two routes take the ingest key as well."""
+    if PUBLIC_DEMO and request.endpoint in ("bas.api_start_test_run", "bas.api_end_test_run"):
+        abort(404)
 
 
 @app.after_request
@@ -127,7 +153,9 @@ def _security_headers(resp):
     """Defence-in-depth response headers applied to every route."""
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
-    resp.headers["Referrer-Policy"] = "no-referrer"
+    # Not "no-referrer": with that, browsers send "Origin: null" with our own
+    # forms, and _refuse_other_sites() could not tell them from anyone's.
+    resp.headers["Referrer-Policy"] = "same-origin"
     resp.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
     # KNOWN LIMITATION: 'unsafe-inline' is present on script-src because
     # all 18 templates carry inline <script> blocks - removing it blocks
@@ -143,8 +171,12 @@ def _security_headers(resp):
         "img-src 'self' data:; "
         "object-src 'none'; "
         "base-uri 'self'; "
+        "form-action 'self'; "
         "frame-ancestors 'none'"
     )
+    # Otherwise the back button shows the logs again after a logout.
+    if request.endpoint != "static":
+        resp.headers["Cache-Control"] = "no-store"
     if os.environ.get("SIEM_HTTPS") == "1":
         resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return resp

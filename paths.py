@@ -43,6 +43,7 @@ import os
 import sys
 
 APP_NAME = "MiniSIEM"
+MAX_REQUEST_BYTES = 1024 * 1024
 
 
 def is_frozen() -> bool:
