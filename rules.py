@@ -51,6 +51,30 @@ def _now():
     return datetime.utcnow().isoformat()
 
 
+def _is_sysmon(log: dict, name: str) -> bool:
+    """collector.py labels a Sysmon event 'Sysmon_DnsQuery', forwarder.py
+    'SysmonDnsQuery'. Same event, so rules must accept both spellings."""
+    return log.get("event_type") in (f"Sysmon_{name}", f"Sysmon{name}")
+
+
+def _basename(path: str) -> str:
+    return path.strip().strip('"').rsplit("\\", 1)[-1]
+
+
+def _message_fields(message: str, *names: str) -> list:
+    """Every value the message gives for a named field, lowercased.
+
+    Covers the three shapes the collectors produce: 'Image=x | ...' from the
+    forwarder, 'GrantedAccess: x | ...' from the local Sysmon parser, and the
+    'New Process Name:   x' lines of a rendered Windows event. All values are
+    returned rather than just one, because a command line is free text that can
+    contain a fake ' | Image=...' of its own: callers check whether ANY value
+    is bad, so a planted harmless one can't hide the real one."""
+    label = "|".join(re.escape(n) for n in names)
+    return [v.strip() for v in re.findall(
+        rf"(?:^|\||[\r\n])[ \t]*(?:{label})[ \t]*[=:]([^|\r\n]*)", message.lower())]
+
+
 def rule_brute_force(new_log: dict):
     """5+ failed logons from the same user OR same source IP within 5 minutes."""
     if new_log["event_id"] != EVENT_FAILED_LOGON:
@@ -756,12 +780,17 @@ def rule_lsass_access_suspicious(new_log: dict):
     lsass.exe with one of these specific rights combinations is
     functionally certain to be a credential-dumping attempt, not a false
     positive from some unrelated tool that happens to touch lsass.exe."""
-    if new_log.get("event_type") != "Sysmon_ProcessAccess":
+    if not _is_sysmon(new_log, "ProcessAccess"):
         return None
     message = (new_log.get("message") or "").lower()
-    if "lsass.exe" not in message:
+    # The local parser writes "<source> accessed <target> | GrantedAccess: x".
+    targets = _message_fields(message, "targetimage") + re.findall(r" accessed ([^|]*)", message)
+    if not any(_basename(t) == "lsass.exe" for t in targets):
         return None
-    matched_mask = next((m for m in LSASS_SUSPICIOUS_ACCESS_MASKS if m in message), None)
+    # Whole value, not substring: 0x101000 is an everyday query-only right
+    # that happens to start with "0x1010".
+    granted = _message_fields(message, "grantedaccess")
+    matched_mask = next((m for m in LSASS_SUSPICIOUS_ACCESS_MASKS if m in granted), None)
     if not matched_mask:
         return None
     return {
@@ -783,7 +812,7 @@ def rule_process_injection(new_log: dict):
     classic process injection (DLL injection, reflective loading, process
     hollowing). Legitimate software essentially never does this; it's one
     of the strongest single-event indicators available."""
-    if new_log.get("event_type") != "Sysmon_CreateRemoteThread":
+    if not _is_sysmon(new_log, "CreateRemoteThread"):
         return None
     return {
         "rule_name": "Process Injection (CreateRemoteThread)",
@@ -805,16 +834,15 @@ def rule_dns_tunneling(new_log: dict):
     unusually long, high-entropy-looking subdomains (the encoded
     data/commands). This checks both - either is suspicious on its own,
     but volume is the more reliable of the two for a first pass."""
-    if new_log.get("event_type") != "Sysmon_DnsQuery":
+    if not _is_sysmon(new_log, "DnsQuery"):
         return None
     message = new_log.get("message") or ""
 
-    query_match = re.search(r"queried\s+(\S+)", message)
-    query_name = query_match.group(1) if query_match else ""
-    longest_label = max((len(part) for part in query_name.split(".")), default=0)
+    query_names = _message_fields(message, "queryname") + re.findall(r" queried (\S+)", message)
+    longest_label = max((len(part) for name in query_names for part in name.split(".")), default=0)
 
     recent = db.get_logs_since(minutes=5)
-    same_host_queries = [l for l in recent if l.get("event_type") == "Sysmon_DnsQuery" and l["host"] == new_log["host"]]
+    same_host_queries = [l for l in recent if _is_sysmon(l, "DnsQuery") and l["host"] == new_log["host"]]
 
     if len(same_host_queries) >= 30:
         return {
