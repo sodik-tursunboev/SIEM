@@ -179,6 +179,55 @@ def rule_log_cleared(new_log: dict):
     }
 
 
+# Patterns whose words are normally separated by other arguments, e.g.
+# "net user eve P@ss /add" or "wmic /node:srv01 process call create". The
+# parts must all appear, in this order. Any other pattern is one plain phrase.
+COMMAND_PARTS = {
+    "net user /add": ("net user", "/add"),
+    "certutil -urlcache": ("certutil", "urlcache"),
+    "wmic process call create": ("wmic", "process", "call create"),
+    "wmic shadowcopy delete": ("wmic", "shadowcopy", "delete"),
+    "win32_shadowcopy delete": ("win32_shadowcopy", "delete"),
+    "findstr /si password": ("findstr", "password"),
+    "del *.log": ("del ", "*.log"),
+    "erase *.log": ("erase ", "*.log"),
+    "remove-item *.log": ("remove-item", "*.log"),
+}
+
+
+def _command_views(log: dict) -> tuple:
+    """The event text as logged, and the same text with everything removed
+    that Windows ignores but a literal match trips over: quotes, carets and
+    backticks, 'a'+'b' string joins, repeated spaces and the '.exe' suffix.
+    Without the second view '"C:\\Windows\\system32\\vssadmin.exe" delete
+    shadows' - which is how a command started from PowerShell is logged - does
+    not contain "vssadmin delete shadows" at all."""
+    raw = (log.get("message") or "").lower()
+    plain = re.sub(r"['\"]\s*\+\s*['\"]", "", raw)
+    plain = re.sub(r"[\^`'\"]", "", plain)
+    plain = re.sub(r"\s+", " ", plain)
+    plain = re.sub(r"\.exe(?= )", "", plain)
+    plain = re.sub(r"\bnet1(?= )", "net", plain)  # net.exe hands its work to net1.exe
+    return raw, plain
+
+
+def _matches_command(views: tuple, pattern: str) -> bool:
+    for text in views:
+        position = 0
+        for part in COMMAND_PARTS.get(pattern, (pattern,)):
+            position = text.find(part, position)
+            if position < 0:
+                break
+            position += len(part)
+        else:
+            return True
+    return False
+
+
+def _is_powershell(views: tuple) -> bool:
+    return any("powershell" in text or "pwsh" in text for text in views)
+
+
 # Each known "living off the land" / attacker tool mapped to its real
 # MITRE ATT&CK technique - much more useful than one generic tag for all of them.
 SUSPICIOUS_TOOL_MITRE = {
@@ -199,9 +248,9 @@ def rule_suspicious_process(new_log: dict):
     if new_log["event_id"] != EVENT_PROCESS_CREATED:
         return None
 
-    message = (new_log.get("message") or "").lower()
+    views = _command_views(new_log)
     for tool, (mitre_id, mitre_name) in SUSPICIOUS_TOOL_MITRE.items():
-        if tool in message:
+        if _matches_command(views, tool):
             return {
                 "rule_name": "Suspicious Process Execution",
                 "severity": "High",
@@ -226,14 +275,27 @@ SUSPICIOUS_POWERSHELL_PATTERNS = [
     "frombase64string", "invoke-mimikatz", "invoke-webrequest", "net.webclient",
 ]
 
+# The same arguments in the other spellings PowerShell accepts: any
+# unambiguous prefix (-ec, -enco, -ex, -wi), "/" or a typographic dash instead
+# of "-", and iex as a pipeline target. Matched against the plain view.
+_DASH = r"[-/\u2013\u2014\u2015]"
+SUSPICIOUS_POWERSHELL_VARIANTS = {
+    "-encodedcommand": re.compile(rf" {_DASH}e(?:c|n[a-z]*)?[ :][a-z0-9+][a-z0-9+/=]{{7,}}(?= |$)"),
+    "-w hidden": re.compile(rf" {_DASH}w[a-z]*[ :](?:h[a-z]*|1)(?!\w)"),
+    "-ep bypass": re.compile(rf" {_DASH}e(?:p|x[a-z]*)[ :]bypass"),
+    "iex": re.compile(r"(?<![\w-])iex(?![\w-])"),
+}
+
 
 def rule_suspicious_powershell(new_log: dict):
     if new_log["event_id"] != EVENT_PROCESS_CREATED:
         return None
-    message = (new_log.get("message") or "").lower()
-    if "powershell" not in message:
+    views = _command_views(new_log)
+    if not _is_powershell(views):
         return None
-    matched = [p for p in SUSPICIOUS_POWERSHELL_PATTERNS if p in message]
+    matched = [p for p in SUSPICIOUS_POWERSHELL_PATTERNS if _matches_command(views, p)]
+    matched += [name for name, pattern in SUSPICIOUS_POWERSHELL_VARIANTS.items()
+                if name not in matched and pattern.search(views[1])]
     if not matched:
         return None
     return {
@@ -321,8 +383,9 @@ def rule_service_installed(new_log: dict):
     to High if the service details look scripted/suspicious."""
     if new_log["event_id"] != EVENT_SERVICE_INSTALLED:
         return None
-    message = (new_log.get("message") or "").lower()
-    looks_suspicious = any(kw in message for kw in ["powershell", "cmd.exe /c", "temp\\", "appdata\\"])
+    views = _command_views(new_log)
+    looks_suspicious = any(_matches_command(views, kw) for kw in
+                           ["powershell", "cmd /c", "%comspec%", "temp\\", "appdata\\"])
     return {
         "rule_name": "New Service Installed",
         "severity": "High" if looks_suspicious else "Medium",
@@ -428,21 +491,18 @@ def rule_discovery_burst(new_log: dict):
     false-positiving on one IT admin running 'whoami' once."""
     if new_log["event_id"] != EVENT_PROCESS_CREATED:
         return None
-    message = (new_log.get("message") or "").lower()
-    matched_command = next((c for c in DISCOVERY_COMMANDS if c in message), None)
-    if not matched_command:
+
+    def discovery_command(l):
+        views = _command_views(l)
+        return next((c for c in DISCOVERY_COMMANDS if _matches_command(views, c)), None)
+
+    if not discovery_command(new_log):
         return None
 
     recent = db.get_logs_since(minutes=5)
-
-    def is_discovery_hit(l):
-        if l["event_id"] != EVENT_PROCESS_CREATED:
-            return False
-        m = (l.get("message") or "").lower()
-        return any(c in m for c in DISCOVERY_COMMANDS)
-
-    same_user = [l for l in recent if is_discovery_hit(l) and new_log["user"] and l["user"] == new_log["user"]]
-    distinct_commands = {next(c for c in DISCOVERY_COMMANDS if c in (l.get("message") or "").lower()) for l in same_user}
+    same_user = [l for l in recent if l["event_id"] == EVENT_PROCESS_CREATED
+                 and new_log["user"] and l["user"] == new_log["user"]]
+    distinct_commands = {discovery_command(l) for l in same_user} - {None}
 
     if len(distinct_commands) >= 4:
         return {
@@ -475,9 +535,9 @@ def rule_lolbin_abuse(new_log: dict):
     Red Team tests specifically target these (T1218 sub-techniques)."""
     if new_log["event_id"] != EVENT_PROCESS_CREATED:
         return None
-    message = (new_log.get("message") or "").lower()
+    views = _command_views(new_log)
     for pattern, (mitre_id, mitre_name) in LOLBIN_PATTERNS.items():
-        if pattern in message:
+        if _matches_command(views, pattern):
             return {
                 "rule_name": "Living-off-the-Land Binary Abuse",
                 "severity": "High",
@@ -491,6 +551,12 @@ def rule_lolbin_abuse(new_log: dict):
     return None
 
 
+# A key called Run, RunOnce, RunServices..., not just any path that starts
+# that way ("C:\\Windows\\System32\\rundll32.exe"). PowerShell takes "/" too.
+RUN_KEY_RE = re.compile(r"\\run(?:once(?:ex)?|services(?:once)?)?(?![\w.])"
+                        r"|currentversion[\\/]+(?:policies[\\/]+explorer[\\/]+)?run")
+
+
 def rule_registry_persistence(new_log: dict):
     """Registry Run/RunOnce keys are one of the most common persistence
     mechanisms - a program listed there launches every time the user (or
@@ -498,10 +564,10 @@ def rule_registry_persistence(new_log: dict):
     keys directly via reg.exe or PowerShell."""
     if new_log["event_id"] != EVENT_PROCESS_CREATED:
         return None
-    message = (new_log.get("message") or "").lower()
-    if "reg add" not in message and "set-itemproperty" not in message:
+    views = _command_views(new_log)
+    if not any(_matches_command(views, p) for p in ("reg add", "set-itemproperty", "new-itemproperty")):
         return None
-    if "\\run" not in message and "currentversion\\run" not in message:
+    if not RUN_KEY_RE.search(views[1]):
         return None
     return {
         "rule_name": "Registry Run Key Persistence",
@@ -522,9 +588,9 @@ def rule_indicator_removal(new_log: dict):
     narrower technique worth its own rule."""
     if new_log["event_id"] != EVENT_PROCESS_CREATED:
         return None
-    message = (new_log.get("message") or "").lower()
-    patterns = ["wevtutil cl", "wevtutil clear-log", "del *.log", "remove-item *.log", "clear-eventlog"]
-    matched = next((p for p in patterns if p in message), None)
+    views = _command_views(new_log)
+    patterns = ["wevtutil cl", "wevtutil clear-log", "del *.log", "erase *.log", "remove-item *.log", "clear-eventlog"]
+    matched = next((p for p in patterns if _matches_command(views, p)), None)
     if not matched:
         return None
     return {
@@ -545,9 +611,9 @@ def rule_remote_service_execution(new_log: dict):
     Team's lateral movement tests lean heavily on this pattern."""
     if new_log["event_id"] != EVENT_PROCESS_CREATED:
         return None
-    message = (new_log.get("message") or "").lower()
-    patterns = ["psexec", "paexec", "\\\\admin$", "sc.exe \\\\", "sc \\\\"]
-    matched = next((p for p in patterns if p in message), None)
+    views = _command_views(new_log)
+    patterns = ["psexec", "psexesvc", "paexec", "\\admin$", "sc.exe \\\\", "sc \\\\"]
+    matched = next((p for p in patterns if _matches_command(views, p)), None)
     if not matched:
         return None
     return {
@@ -569,9 +635,10 @@ def rule_shadow_copy_deletion(new_log: dict):
     files is one of the most reliable ransomware indicators there is."""
     if new_log["event_id"] != EVENT_PROCESS_CREATED:
         return None
-    message = (new_log.get("message") or "").lower()
-    patterns = ["vssadmin delete shadows", "wbadmin delete", "bcdedit /set", "wmic shadowcopy delete"]
-    matched = next((p for p in patterns if p in message), None)
+    views = _command_views(new_log)
+    patterns = ["vssadmin delete shadows", "wbadmin delete", "bcdedit /set", "wmic shadowcopy delete",
+                "win32_shadowcopy delete"]
+    matched = next((p for p in patterns if _matches_command(views, p)), None)
     if not matched:
         return None
     return {
@@ -592,9 +659,9 @@ def rule_unsecured_credential_search(new_log: dict):
     answer files that sometimes contain plaintext passwords."""
     if new_log["event_id"] != EVENT_PROCESS_CREATED:
         return None
-    message = (new_log.get("message") or "").lower()
-    patterns = ["cmdkey /list", "findstr /si password", "unattend.xml", "sysprep.inf", "findstr /spin password"]
-    matched = next((p for p in patterns if p in message), None)
+    views = _command_views(new_log)
+    patterns = ["cmdkey /list", "findstr /si password", "unattend.xml", "sysprep.inf"]
+    matched = next((p for p in patterns if _matches_command(views, p)), None)
     if not matched:
         return None
     return {
@@ -678,6 +745,10 @@ def rule_suspicious_parent_child(new_log: dict):
     }
 
 
+# -Version, or any shorter prefix PowerShell accepts for it (-v, -ver, /version).
+POWERSHELL_V2_RE = re.compile(r"(?:[-\u2013\u2014\u2015]v|/ve)(?:e?r?s?i?o?n?)[ :]*2\b")
+
+
 def rule_powershell_downgrade(new_log: dict):
     """Attackers deliberately force PowerShell to run in version 2 mode
     specifically because PSv2 predates AMSI (Antimalware Scan Interface)
@@ -685,10 +756,10 @@ def rule_powershell_downgrade(new_log: dict):
     evasion technique, not something that happens by accident."""
     if new_log["event_id"] != EVENT_PROCESS_CREATED:
         return None
-    message = (new_log.get("message") or "").lower()
-    if "powershell" not in message:
+    views = _command_views(new_log)
+    if not _is_powershell(views):
         return None
-    if not re.search(r"-version\s*2\b|-v\s*2\b", message):
+    if not POWERSHELL_V2_RE.search(views[1]):
         return None
     return {
         "rule_name": "PowerShell Downgrade Attack",
@@ -712,7 +783,7 @@ def rule_powershell_obfuscation(new_log: dict):
     if new_log["event_id"] != EVENT_PROCESS_CREATED:
         return None
     message = new_log.get("message") or ""
-    if "powershell" not in message.lower():
+    if not _is_powershell(_command_views(new_log)):
         return None
     indicators = []
     if message.count("`") >= 3:
@@ -750,8 +821,8 @@ def rule_amsi_bypass(new_log: dict):
     attempt to blind AV to whatever runs next."""
     if new_log["event_id"] != EVENT_PROCESS_CREATED:
         return None
-    message = (new_log.get("message") or "").lower()
-    matched = next((p for p in AMSI_BYPASS_PATTERNS if p in message), None)
+    views = _command_views(new_log)
+    matched = next((p for p in AMSI_BYPASS_PATTERNS if _matches_command(views, p)), None)
     if not matched:
         return None
     return {
