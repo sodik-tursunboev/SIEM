@@ -559,7 +559,7 @@ def api_export_logs_csv():
     except query_lang.QueryError as e:
         return jsonify({"error": str(e)}), 400
     return _csv_download("logs_export", [
-        "timestamp", "source", "event_id", "event_type", "user", "source_ip", "host", "message"], rows, total)
+        "timestamp", "source", "event_id", "event_type", "user", "source_ip", "host", "message", "sender_ip"], rows, total)
 
 
 # Building one reads every alert of the period into memory.

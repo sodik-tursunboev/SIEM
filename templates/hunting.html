@@ -146,7 +146,7 @@ async function runHunt(){
   for (const l of data.logs){
     html += `<tr><td>${fmtTime(l.timestamp)}</td><td>${escapeHtml(l.source)}</td><td>${escapeHtml(l.event_type)}</td>
       <td>${l.user ? `<a href="/timeline?type=user&value=${encodeURIComponent(l.user)}">${escapeHtml(l.user)}</a>` : '-'}</td>
-      <td>${l.host ? `<a href="/timeline?type=host&value=${encodeURIComponent(l.host)}">${escapeHtml(l.host)}</a>` : '-'}</td>
+      <td>${l.host ? `<a href="/timeline?type=host&value=${encodeURIComponent(l.host)}">${escapeHtml(l.host)}</a>` : '-'}${l.sender_ip ? `<div style="color:var(--text-dim); font-size:11px;" title="The address this event really came from. The host name is only what the sender claims.">sent by ${escapeHtml(l.sender_ip)}</div>` : ''}</td>
       <td>${escapeHtml(l.source_ip)||'-'}</td><td style="max-width:320px;white-space:normal;">${escapeHtml(l.message)||''}</td></tr>`;
   }
   html += '</tbody></table>';

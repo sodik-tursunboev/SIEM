@@ -50,7 +50,7 @@
   <div class="card" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
     <span style="font-family:var(--mono); font-size:12px; color:var(--text-dim);">Live feed <b style="color:var(--signal);">●</b> auto-refresh 3s</span>
     <div style="display:flex; gap:8px;">
-      <button class="btn" data-click="generateAiSummary" id="ai-summary-btn">AI SUMMARY / 24H</button>
+      <button class="btn" data-click="generateAiSummary" id="ai-summary-btn" title="Sends the alerts of the last 24 hours (rule names, descriptions, user names, IP addresses) to the configured AI provider, Anthropic or Groq.">AI SUMMARY / 24H</button>
       <a class="btn" href="/api/report/daily">DAILY REPORT</a>
       <a class="btn" href="/api/report/weekly">WEEKLY REPORT</a>
     </div>
@@ -320,7 +320,7 @@ async function refreshLogs(){
 
   let html = '<table><thead><tr><th>Time</th><th>Source</th><th>Event</th><th>User</th><th>Host</th><th>Source IP</th></tr></thead><tbody>';
   for (const l of logs){
-    html += `<tr><td>${fmtTime(l.timestamp)}</td><td>${escapeHtml(l.source)}</td><td>${escapeHtml(l.event_type)}</td><td>${escapeHtml(l.user)||'-'}</td><td>${escapeHtml(l.host)||'-'}</td><td>${escapeHtml(l.source_ip)||'-'}</td></tr>`;
+    html += `<tr><td>${fmtTime(l.timestamp)}</td><td>${escapeHtml(l.source)}</td><td>${escapeHtml(l.event_type)}</td><td>${escapeHtml(l.user)||'-'}</td><td>${escapeHtml(l.host)||'-'}${l.sender_ip ? `<div style="color:var(--text-dim); font-size:11px;" title="The address this event really came from. The host name is only what the sender claims.">sent by ${escapeHtml(l.sender_ip)}</div>` : ''}</td><td>${escapeHtml(l.source_ip)||'-'}</td></tr>`;
   }
   html += '</tbody></table>';
   container.innerHTML = html;

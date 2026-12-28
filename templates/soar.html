@@ -58,7 +58,9 @@ function fmtTime(iso){
 
 async function approveAction(id){
   if (!confirm('Execute this response action now? This runs a real command on the host.')) return;
-  await fetch(`/api/soar/actions/${id}/approve`, {method: 'POST'});
+  const r = await fetch(`/api/soar/actions/${id}/approve`, {method: 'POST'});
+  const data = await r.json().catch(() => ({}));
+  if (!data.ok) alert(data.error || data.output || 'The action was not carried out.');
   loadActions();
 }
 

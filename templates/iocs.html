@@ -93,7 +93,7 @@ async function searchIndicator(){
 
   let html = '<table><thead><tr><th>Time</th><th>Source</th><th>Event</th><th>User</th><th>Host</th><th>Source IP</th><th>Message</th></tr></thead><tbody>';
   for (const l of data.results){
-    html += `<tr><td>${fmtTime(l.timestamp)}</td><td>${escapeHtml(l.source)}</td><td>${escapeHtml(l.event_type)}</td><td>${escapeHtml(l.user)||'-'}</td><td>${escapeHtml(l.host)||'-'}</td><td>${escapeHtml(l.source_ip)||'-'}</td><td style="max-width:280px;white-space:normal;">${escapeHtml(l.message)||''}</td></tr>`;
+    html += `<tr><td>${fmtTime(l.timestamp)}</td><td>${escapeHtml(l.source)}</td><td>${escapeHtml(l.event_type)}</td><td>${escapeHtml(l.user)||'-'}</td><td>${escapeHtml(l.host)||'-'}${l.sender_ip ? `<div style="color:var(--text-dim); font-size:11px;" title="The address this event really came from. The host name is only what the sender claims.">sent by ${escapeHtml(l.sender_ip)}</div>` : ''}</td><td>${escapeHtml(l.source_ip)||'-'}</td><td style="max-width:280px;white-space:normal;">${escapeHtml(l.message)||''}</td></tr>`;
   }
   html += '</tbody></table>';
   container.innerHTML = html;

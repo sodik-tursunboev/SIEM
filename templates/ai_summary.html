@@ -27,6 +27,8 @@
     <div class="panel-sub">
       Summarizes recent alerts into a short, plain-English incident report using an LLM.
       Requires an API key configured on the server (ANTHROPIC_API_KEY or GROQ_API_KEY) - see ai_summary.py.
+      The button sends the alerts of the chosen period (rule names, descriptions, user names, IP addresses)
+      to that provider, Anthropic or Groq. Don't use it where this data may not leave the organization.
     </div>
 
     <div class="filterbar" style="margin-top:16px;">
