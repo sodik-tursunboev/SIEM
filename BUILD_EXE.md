@@ -15,8 +15,9 @@ Takes 1–3 minutes. Result: **`dist\MiniSIEM.exe`**
 Double-click `MiniSIEM.exe`. A console window opens showing live
 detections, and your browser opens the dashboard automatically.
 
-First login: `admin` with the password shown in the console window at the
-first start. Change it via My Account.
+First login: `admin` with the random password shown in the console window at
+the first start. Until you change it (My Account page) it is also in
+`initial_admin_password.txt` in the data folder below.
 
 **To collect the Security log (logons, new accounts, process starts), right-click
 and choose "Run as administrator".** Without it Windows refuses access to that
