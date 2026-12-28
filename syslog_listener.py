@@ -13,17 +13,23 @@ Using 5514 means this runs fine as a normal user. If you control the
 sending device, point it at 5514. If you need to receive on the real
 default port 514, run this specific process elevated and change the port.
 
+Syslog has no authentication: whoever can reach the port can send any line,
+for any host name, from a forged address. It listens on every network interface
+by default; set SIEM_SYSLOG_BIND=127.0.0.1 if no other device sends to it. The
+address a line came from is stored as sender_ip.
+
 Run standalone: python syslog_listener.py
 Or launched automatically by app.py in a background thread.
 """
 
+import os
 import socket
 import re
 import threading
 from datetime import datetime
 
+import collector
 import database as db
-import rules
 import linux_rules
 
 DEFAULT_PORT = 5514
@@ -73,25 +79,25 @@ def _parse_syslog_line(raw: str, sender_ip: str):
     return {
         "source": "Syslog",
         "event_id": 0,
-        "event_type": event_type,
-        "user": refined_user,
+        "event_type": event_type[:100],
+        "user": refined_user[:256],
         "source_ip": refined_ip,
-        "host": host,
-        "message": message[:500],
+        "host": host[:256],
+        "message": message[:collector.MAX_KEPT_MESSAGE],  # cut short, padding hid the end of a sudo command
         "timestamp": datetime.utcnow().isoformat(),
+        "sender_ip": sender_ip,
     }
 
 
 def _save_syslog_event(parsed):
-    log_id = db.insert_log(parsed)
-    parsed["id"] = log_id
-    alerts = rules.evaluate(parsed)
-    print(f"[SYSLOG] {parsed['host']} {parsed['event_type']}: {parsed['message'][:80]}")
+    entry, alerts = collector.save_event(**parsed)
+    collector.say(f"[SYSLOG] {entry['host']} {entry['event_type']}: {entry['message'][:80]}")
     for a in alerts:
-        print(f"   -> ALERT [{a['severity']}] {a['rule_name']}: {a['description']}")
+        collector.say(f"   -> ALERT [{a['severity']}] {a['rule_name']}: {a['description']}")
 
 
-def run_syslog_listener(port=DEFAULT_PORT, bind_addr="0.0.0.0"):
+def run_syslog_listener(port=DEFAULT_PORT, bind_addr=None):
+    bind_addr = bind_addr or os.environ.get("SIEM_SYSLOG_BIND") or "0.0.0.0"
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.bind((bind_addr, port))
@@ -103,7 +109,9 @@ def run_syslog_listener(port=DEFAULT_PORT, bind_addr="0.0.0.0"):
     print(f"[SYSLOG] Listening for syslog messages on UDP {bind_addr}:{port}")
     while True:
         try:
-            data, addr = sock.recvfrom(8192)
+            # The largest UDP datagram. Windows does not cut a longer one to
+            # fit, it raises an error and the line is gone.
+            data, addr = sock.recvfrom(65535)
             raw = data.decode("utf-8", errors="replace")
             parsed = _parse_syslog_line(raw, addr[0])
             _save_syslog_event(parsed)
