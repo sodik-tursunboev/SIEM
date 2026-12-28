@@ -197,6 +197,13 @@ class FieldTests(CollectorCase):
             self.assertEqual(event["user"], "bob")
         self.assertLess(len(self.parse(4688, inserts(15, _8="a" * 40000))["message"]), 9000)
 
+    def test_the_parent_process_is_kept(self):
+        event = self.parse(4688, inserts(15, _13=r"C:\Office\WINWORD.EXE", _8="a" * 9000))
+        self.assertIn("ParentProcessName=C:\\Office\\WINWORD.EXE | ", event["message"])
+        self.message = "Image: C:\\cmd.exe\r\nCommandLine: " + "a" * 600 + "\r\nParentImage: C:\\Office\\WINWORD.EXE"
+        event = collector._parse_sysmon_event(record(1, 1))
+        self.assertIn("| ParentImage: C:\\Office\\WINWORD.EXE |", event["message"])
+
     def test_weak_kerberos_encryption_survives_the_cap(self):
         self.message = "x" * 600
         for _ in range(3):

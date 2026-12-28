@@ -146,7 +146,7 @@ IP_FIELD_CANDIDATES = ["IpAddress", "SourceIp", "DestinationIp", "SourceAddress"
 # more real detection content is available to match against.
 MESSAGE_FIELD_CANDIDATES = [
     "ShareName",  # Preserve the detection field before the 500-character cap.
-    "NewProcessName", "ProcessName", "Image", "ParentImage", "CommandLine",
+    "NewProcessName", "ProcessName", "Image", "ParentImage", "ParentProcessName", "CommandLine",
     "TargetFilename", "ObjectName", "ServiceFileName", "ImagePath", "ServiceName",
     "TaskName", "DestinationIp", "DestinationPort", "QueryName",
     "TargetUserName", "SubjectUserName", "RelativeTargetName",
@@ -161,7 +161,7 @@ MAX_MESSAGE = 500
 MAX_COMMAND_MESSAGE = 8192
 COMMAND_EVENT_IDS = {4688, 7045}
 
-ADMINISTRATORS_SID = "S-1-5-32-544"
+USERS_SID = "S-1-5-32-545"
 _created_accounts = {}   # SID -> name, from the 4720 events seen so far
 
 # Characters XML 1.0 does not allow, raw or as &#1;. Windows writes them into
@@ -219,15 +219,16 @@ def _event_user(event_id, fields):
 
     # Added to a group. TargetUserName is the group here, and Windows writes
     # "-" as the name of a member of a local group and gives only the SID, so
-    # the name comes from the event that created the account. Only for
-    # Administrators: Windows also adds every new account to Users, and the
-    # rule reads "created, then added" as an attacker making an admin.
+    # the name comes from the event that created the account. Not for the
+    # Users group: Windows adds every new account to it, and the rule reads
+    # "created, then added" as an attacker making an admin.
     name, sid = _first_present(fields, ["MemberName"]), fields.get("MemberSid", "")
     if name.upper().startswith("CN="):  # "CN=John Doe,CN=Users,DC=corp"
-        return name.split(",")[0][3:]
-    if not name and fields.get("TargetSid") == ADMINISTRATORS_SID:
+        name = name.split(",")[0][3:]
+    elif not name and fields.get("TargetSid") != USERS_SID:
         name = _created_accounts.get(sid, "")
-    return name or sid
+    fields["MemberName"] = name or sid  # the rule reads it from the message
+    return fields["MemberName"]
 
 
 def _first_present(fields, candidates):

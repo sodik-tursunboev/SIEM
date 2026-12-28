@@ -218,6 +218,11 @@ class ContentTests(ForwarderCase):
         self.assertIn("vssadmin delete shadows", event["message"])
         self.assertLessEqual(len(self.forward(4688, CommandLine="a" * 40000)["message"]), 8192)
 
+    def test_a_native_process_event_names_its_parent(self):
+        event = self.forward(4688, NewProcessName=r"C:\Windows\System32\cmd.exe", CommandLine="a" * 9000,
+                             ParentProcessName=r"C:\Program Files\Microsoft Office\WINWORD.EXE")
+        self.assertIn("WINWORD.EXE", event["message"])
+
     def test_a_service_reports_what_it_runs(self):
         self.channel = ("System", "System")
         event = self.forward(7045, ServiceName="Updater", ImagePath="cmd.exe /c powershell -enc AAAA")
@@ -233,8 +238,9 @@ class ContentTests(ForwarderCase):
         sid = "S-1-5-21-1-2-3-1013"
         self.assertEqual(self.forward(4720, TargetUserName="eve", TargetSid=sid)["user"], "eve")
         group = dict(MemberName="-", MemberSid=sid, SubjectUserName="helpdesk")
-        self.assertEqual(self.forward(4732, TargetUserName="Administrators", TargetSid="S-1-5-32-544",
-                                      **group)["user"], "eve")
+        event = self.forward(4732, TargetUserName="Administrators", TargetSid="S-1-5-32-544", **group)
+        self.assertEqual(event["user"], "eve")
+        self.assertIn("MemberName=eve", event["message"])
         self.assertEqual(self.forward(4732, TargetUserName="Users", TargetSid="S-1-5-32-545", **group)["user"], sid)
         self.assertEqual(self.forward(4732, TargetUserName="Administrators", TargetSid="S-1-5-32-544",
                                       MemberName="CN=Ann Lee,CN=Users,DC=lab", MemberSid=sid)["user"], "Ann Lee")

@@ -140,7 +140,7 @@ IP_INSERT_INDEX = {4624: 18, 4625: 19, 4768: 9, 4769: 6, 5140: 5, 5145: 5}
 # so the cap below cut it off and no command-line rule could match.
 KEPT_INSERTS = {
     5140: [("ShareName", 7)], 5145: [("ShareName", 7)],
-    4688: [("NewProcessName", 5), ("CommandLine", 8)],
+    4688: [("NewProcessName", 5), ("ParentProcessName", 13), ("CommandLine", 8)],
     4768: [("TicketEncryptionType", 7)],
     4769: [("TicketEncryptionType", 5), ("ServiceName", 2)],
     7045: [("ServiceName", 0), ("ImagePath", 1)],
@@ -150,23 +150,21 @@ MAX_MESSAGE = 500        # rendered text, mostly the same Windows sentences
 MAX_KEPT_MESSAGE = 8192  # the values above. cmd.exe takes 8191 characters, and
                          # padding a command must not push it out of the log.
 
-ADMINISTRATORS_SID = "S-1-5-32-544"
+USERS_SID = "S-1-5-32-545"
 _created_accounts = {}   # SID -> name, from the 4720 events seen so far
 
 
 def _group_member(name, sid, group_sid):
     """Who was added to the group in a 4732 event. Windows writes "-" as the
     name of a member of a local group and gives only the SID, so the name comes
-    from the event that created the account. Only for Administrators: Windows
-    also adds every new account to Users, and the rule reads "created, then
-    added" as an attacker making an admin."""
+    from the event that created the account. Not for the Users group: Windows
+    adds every new account to it, and the rule reads "created, then added" as
+    an attacker making an admin."""
     if name.upper().startswith("CN="):  # "CN=John Doe,CN=Users,DC=corp"
         return name.split(",")[0][3:]
     if name and name != "-":
         return name
-    if group_sid == ADMINISTRATORS_SID:
-        return _created_accounts.get(sid, sid)
-    return sid
+    return sid if group_sid == USERS_SID else _created_accounts.get(sid, sid)
 
 
 def _clean_ip(value):
@@ -264,10 +262,12 @@ def _parse_sysmon_event(event, debug=False):
     if event_id == SYSMON_PROCESS_CREATE:
         command_line = _extract_sysmon_field(message, "CommandLine")
         image = _extract_sysmon_field(message, "Image")
+        parent = _extract_sysmon_field(message, "ParentImage")
         # Reconstruct a message that puts the command line front and
         # center, since that's the text our detection rules pattern-match
-        # against (mimikatz, -enc, DownloadString, etc.).
-        readable = f"Sysmon ProcessCreate: {image} | CommandLine: {command_line}"
+        # against (mimikatz, -enc, DownloadString, etc.). The parent goes
+        # before it, where a long command line can't push it out.
+        readable = f"Sysmon ProcessCreate: {image} | ParentImage: {parent} | CommandLine: {command_line}"
         return {
             "source": "Sysmon",
             "event_id": rules.EVENT_PROCESS_CREATED,   # 4688 - matches existing rules
@@ -275,7 +275,7 @@ def _parse_sysmon_event(event, debug=False):
             "user": user,
             "source_ip": "",
             "host": platform.node(),
-            "message": readable[:500],
+            "message": readable[:MAX_KEPT_MESSAGE],
         }
 
     if event_id == SYSMON_PROCESS_ACCESS:
