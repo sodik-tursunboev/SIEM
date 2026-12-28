@@ -8,7 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
-<script>(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
+<script nonce="{{ csp_nonce }}">(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
 <style>
   #new-sigma-yaml {
     width:100%; min-height:220px; background:var(--ink); border:1px solid var(--border); color:var(--text);
@@ -54,14 +54,14 @@ tags:
 </textarea>
     <div id="sigma-error" class="sigma-error"></div>
     <div style="margin-top:10px;">
-      <button class="btn btn-primary" onclick="addSigmaRule();">Save rule</button>
+      <button class="btn btn-primary" data-click="addSigmaRule">Save rule</button>
     </div>
   </div>
 
 </main>
 <footer>Mini SIEM · Sigma Rules</footer>
 
-<script>
+<script nonce="{{ csp_nonce }}">
 async function loadSigmaRules(){
   const r = await fetch('/api/sigma');
   const rules = await r.json();
@@ -78,7 +78,7 @@ async function loadSigmaRules(){
       <td><code>${escapeHtml(r.condition)}</code></td>
       <td>${(r.tags||[]).map(t => `<span class="mitre-tag">${escapeHtml(t)}</span>`).join(' ')}</td>
       <td style="color:var(--text-dim); font-size:11px;">${escapeHtml(r.file)}</td>
-      <td>${r.file.startsWith('custom_') ? `<button class="btn btn-danger" onclick="deleteSigmaRule('${escapeJsAttr(r.file)}')">Delete</button>` : ''}</td>
+      <td>${r.file.startsWith('custom_') ? `<button class="btn btn-danger" data-click="deleteSigmaRule" data-arg="${escapeHtml(r.file)}">Delete</button>` : ''}</td>
     </tr>`;
   }
   html += '</tbody></table>';
@@ -106,6 +106,8 @@ async function deleteSigmaRule(filename){
   await fetch(`/api/sigma/${encodeURIComponent(filename)}/delete`, {method: 'POST'});
   loadSigmaRules();
 }
+
+onEvent('click', {addSigmaRule, deleteSigmaRule: el => deleteSigmaRule(el.dataset.arg)});
 
 loadSigmaRules();
 </script>

@@ -26,7 +26,7 @@ from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 from flask import (
     Flask, render_template, jsonify, send_file, abort, request, Response,
-    session, redirect, url_for, flash, make_response,
+    session, redirect, url_for, flash, make_response, g,
 )
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash
@@ -157,16 +157,14 @@ def _security_headers(resp):
     # forms, and _refuse_other_sites() could not tell them from anyone's.
     resp.headers["Referrer-Policy"] = "same-origin"
     resp.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
-    # KNOWN LIMITATION: 'unsafe-inline' is present on script-src because
-    # all 18 templates carry inline <script> blocks - removing it blocks
-    # every page's JavaScript. That weakens CSP's XSS containment, so it
-    # is deliberate and documented rather than quietly ignored. Proper fix
-    # is per-request nonces (see README hardening notes). The other
-    # directives still hold: no external script origins, no framing, no
-    # object/embed, base-uri locked.
+    # Scripts run from static/ or with this response's nonce, nothing else:
+    # no inline handler (see onEvent in utils.js) and no injected <script>.
+    # style-src keeps 'unsafe-inline' for the many style attributes, which
+    # can deface a page but not run code.
+    nonce = f" 'nonce-{g.csp_nonce}'" if "csp_nonce" in g else ""
     resp.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline'; "
+        f"script-src 'self'{nonce}; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; "
         "object-src 'none'; "
@@ -277,8 +275,11 @@ def logout():
 
 @app.context_processor
 def inject_user():
-    """Makes the logged-in user available in every template automatically."""
-    return {"current_username": session.get("username"), "current_role": session.get("role")}
+    """Makes the logged-in user, and the nonce of the page's own scripts,
+    available in every template automatically."""
+    g.setdefault("csp_nonce", secrets.token_urlsafe(16))
+    return {"current_username": session.get("username"), "current_role": session.get("role"),
+            "csp_nonce": g.csp_nonce}
 
 
 # ---------------------------------------------------------------------

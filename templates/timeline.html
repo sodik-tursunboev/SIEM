@@ -8,7 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
-<script>(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
+<script nonce="{{ csp_nonce }}">(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
 <style>
   .tl-item { display:flex; gap:14px; padding:10px 0; border-left:2px solid var(--border); position:relative; padding-left:20px; margin-left:6px; }
   .tl-item::before {
@@ -32,7 +32,7 @@
       <label>Look up</label>
       <select id="f-type"><option value="user">User</option><option value="host">Host</option></select>
       <input type="text" id="f-value" placeholder="username or hostname...">
-      <button class="btn btn-primary" onclick="loadTimeline();">Show timeline</button>
+      <button class="btn btn-primary" data-click="loadTimeline">Show timeline</button>
     </div>
     <div id="timeline-container"></div>
   </div>
@@ -40,7 +40,7 @@
 </main>
 <footer>Mini SIEM · Attack Timeline</footer>
 
-<script>
+<script nonce="{{ csp_nonce }}">
 function fmtTime(iso){ const d = new Date(iso + 'Z'); return d.toLocaleString([], {month:'short', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit'}); }
 
 async function loadTimeline(){
@@ -69,6 +69,8 @@ async function loadTimeline(){
   }
   container.innerHTML = html;
 }
+
+onEvent('click', {loadTimeline});
 
 // Support arriving here from a link elsewhere (e.g. /timeline?type=host&value=WS-1)
 const urlParams = new URLSearchParams(window.location.search);

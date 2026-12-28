@@ -8,7 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
-<script>(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
+<script nonce="{{ csp_nonce }}">(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
 </head>
 <body>
 {% include '_nav.html' %}
@@ -23,7 +23,7 @@
 </main>
 <footer>Mini SIEM · Asset Inventory</footer>
 
-<script>
+<script nonce="{{ csp_nonce }}">
 function fmtTime(iso){ if(!iso) return '-'; const d = new Date(iso + 'Z'); return d.toLocaleString([], {month:'short', day:'2-digit', hour:'2-digit', minute:'2-digit'}); }
 
 async function updateAsset(hostname, field, value){
@@ -57,22 +57,26 @@ async function loadAssets(){
     html += `<tr>
       <td><a href="/timeline?type=host&value=${encodeURIComponent(a.hostname)}">${escapeHtml(a.hostname)}</a></td>
       <td>
-        <select class="status-select" onchange="updateAsset('${escapeJsAttr(a.hostname)}','criticality',this.value)">
+        <select class="status-select" data-change="updateAsset" data-host="${escapeHtml(a.hostname)}" data-field="criticality">
           ${['Low','Medium','High','Critical'].map(c => `<option value="${c}" ${a.criticality===c?'selected':''}>${c}</option>`).join('')}
         </select>
       </td>
-      <td><input type="text" value="${escapeHtml(a.owner||'')}" style="background:transparent;border:none;color:var(--text);font-family:var(--mono);font-size:12px;width:100px;" onblur="updateAsset('${escapeJsAttr(a.hostname)}','owner',this.value)"></td>
+      <td><input type="text" value="${escapeHtml(a.owner||'')}" style="background:transparent;border:none;color:var(--text);font-family:var(--mono);font-size:12px;width:100px;" data-focusout="updateAsset" data-host="${escapeHtml(a.hostname)}" data-field="owner"></td>
       <td>${a.log_count}</td>
       <td>${a.alert_count > 0 ? `<span class="sev sev-High">${a.alert_count}</span>` : '0'}</td>
       <td>${a.distinct_users}</td>
       <td>${fmtTime(a.first_seen)}</td>
       <td>${fmtTime(a.last_seen)}</td>
-      <td><input type="text" value="${escapeHtml(a.notes||'')}" style="background:transparent;border:none;color:var(--text);font-family:var(--mono);font-size:12px;width:140px;" onblur="updateAsset('${escapeJsAttr(a.hostname)}','notes',this.value)"></td>
+      <td><input type="text" value="${escapeHtml(a.notes||'')}" style="background:transparent;border:none;color:var(--text);font-family:var(--mono);font-size:12px;width:140px;" data-focusout="updateAsset" data-host="${escapeHtml(a.hostname)}" data-field="notes"></td>
     </tr>`;
   }
   html += '</tbody></table>';
   container.innerHTML = html;
 }
+
+const fieldActions = {updateAsset: el => updateAsset(el.dataset.host, el.dataset.field, el.value)};
+onEvent('change', fieldActions);
+onEvent('focusout', fieldActions);
 
 loadAssets();
 </script>

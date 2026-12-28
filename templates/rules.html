@@ -8,7 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
-<script>(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
+<script nonce="{{ csp_nonce }}">(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
 <style>
   .toggle {
     position:relative; display:inline-block; width:38px; height:20px; cursor:pointer;
@@ -48,7 +48,7 @@
 </main>
 <footer>Mini SIEM · Detection Rules</footer>
 
-<script>
+<script nonce="{{ csp_nonce }}">
 const CAN_TOGGLE = {{ 'true' if current_role in ('Analyst', 'Admin') else 'false' }};
 
 function fmtTime(iso){
@@ -94,7 +94,7 @@ async function loadRules(){
       <td>${rule.hit_count}</td>
       <td>
         <label class="toggle ${toggleDisabledClass}">
-          <input type="checkbox" ${rule.enabled ? 'checked' : ''} onchange="toggleRule('${escapeJsAttr(rule.rule_key)}', this)">
+          <input type="checkbox" ${rule.enabled ? 'checked' : ''} data-change="toggleRule" data-arg="${escapeHtml(rule.rule_key)}">
           <span class="slider"></span>
         </label>
       </td>
@@ -103,6 +103,8 @@ async function loadRules(){
   html += '</tbody></table>';
   container.innerHTML = html;
 }
+
+onEvent('change', {toggleRule: el => toggleRule(el.dataset.arg, el)});
 
 loadRules();
 setInterval(loadRules, 8000);

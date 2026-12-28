@@ -8,7 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
-<script>(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
+<script nonce="{{ csp_nonce }}">(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
 <style>
   .tactic-col { display:flex; flex-direction:column; gap:8px; min-width:190px; }
   .tactic-header {
@@ -37,7 +37,7 @@
 </main>
 <footer>Mini SIEM · MITRE ATT&amp;CK Heatmap</footer>
 
-<script>
+<script nonce="{{ csp_nonce }}">
 function heatColor(count, max){
   const ratio = max > 0 ? count / max : 0;
   if (ratio > 0.66) return {bg: 'rgba(229,72,77,.18)', border: 'rgba(229,72,77,.5)', text: 'var(--accent)'};

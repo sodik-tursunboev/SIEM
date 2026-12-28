@@ -8,7 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
-<script>(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
+<script nonce="{{ csp_nonce }}">(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
 <style>
   .summary-box {
     font-family: var(--sans); font-size: 14px; line-height: 1.6; color: var(--text);
@@ -38,7 +38,7 @@
         <option value="24" selected>Last 24 hours</option>
         <option value="168">Last 7 days</option>
       </select>
-      <button class="btn btn-primary" id="generate-btn" onclick="generateSummary()">Generate Summary</button>
+      <button class="btn btn-primary" id="generate-btn" data-click="generateSummary">Generate Summary</button>
     </div>
 
     <div id="summary-box" class="summary-box placeholder">Click "Generate Summary" to analyze recent alerts.</div>
@@ -47,7 +47,7 @@
 </main>
 <footer>Mini SIEM · AI Incident Summary</footer>
 
-<script>
+<script nonce="{{ csp_nonce }}">
 async function generateSummary(){
   const hours = document.getElementById('hours-select').value;
   const box = document.getElementById('summary-box');
@@ -77,6 +77,8 @@ async function generateSummary(){
     btn.textContent = 'Generate Summary';
   }
 }
+
+onEvent('click', {generateSummary});
 </script>
 </body>
 </html>

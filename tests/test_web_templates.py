@@ -1,48 +1,68 @@
 """Log fields are written by whoever attacks the monitored machine. None of
 them may become markup or script in the analyst's browser."""
 import glob
-import html
-import json
 import os
 import re
-import shutil
-import subprocess
 import unittest
 
 from web_base import WebTestCase
 
+from test_web_access import ROUTES, concrete
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HOSTILE = ["plain", "it's", "&#39;);x();//", "&apos;,x(),&apos;", "\\');x();//", "\\", '"><b onx=x()>', "</script>",
-           "a\nb\r", "&amp;#39;", "${x()}"]
+PAGES = [concrete(rule) for (method, rule), need in ROUTES.items()
+         if method == "GET" and not rule.startswith(("/api/", "/static/", "/logout"))]
 
 
-def template(name):
-    with open(os.path.join(ROOT, "templates", name), encoding="utf-8") as f:
-        return f.read()
+def sources():
+    for path in glob.glob(os.path.join(ROOT, "templates", "*.html")) + glob.glob(os.path.join(ROOT, "static", "*.js")):
+        with open(path, encoding="utf-8") as f:
+            yield os.path.basename(path), f.read()
 
 
-class Escaping(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("node"), "node is not installed")
-    def test_a_value_inside_an_inline_handler_stays_a_value(self):
-        """What the browser does: decode the attribute, then run it as code."""
-        script = open(os.path.join(ROOT, "static", "utils.js"), encoding="utf-8").read()
-        script += "\nprocess.stdout.write(JSON.parse(process.argv[1]).map(escapeJsAttr).join('\\0'));"
-        out = subprocess.run(["node", "-e", script, json.dumps(HOSTILE)], capture_output=True, text=True, timeout=30)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        for value, attribute in zip(HOSTILE, out.stdout.split("\0"), strict=True):
-            with self.subTest(value=value):
-                self.assertNotIn('"', attribute)
-                code = "process.stdout.write(JSON.stringify('" + html.unescape(attribute) + "'))"
-                back = subprocess.run(["node", "-e", code], capture_output=True, text=True, timeout=30)
-                self.assertEqual(back.returncode, 0, back.stderr[:300])
-                self.assertEqual(json.loads(back.stdout), value)
+class Policy(WebTestCase):
+    def test_only_the_pages_own_scripts_may_run(self):
+        client = self.client("root")
+        self.assertGreaterEqual(len(PAGES), 18)
+        for path in PAGES:
+            with self.subTest(page=path):
+                response = client.get(path)
+                self.assertEqual(response.status_code, 200)
+                policy = dict(part.strip().split(" ", 1) for part in
+                              response.headers["Content-Security-Policy"].split(";"))
+                nonce = re.fullmatch(r"'self' 'nonce-([\w-]{20,})'", policy["script-src"]).group(1)
+                page = response.get_data(as_text=True)
+                for tag in re.findall(r"<script\b[^>]*>", page):
+                    self.assertTrue(f'nonce="{nonce}"' in tag or 'src="/static/' in tag, tag)
 
-    def test_every_value_in_an_inline_handler_is_escaped_for_it(self):
-        for path in glob.glob(os.path.join(ROOT, "templates", "*.html")):
-            with open(path, encoding="utf-8") as f:
-                for handler in re.findall(r'\son\w+="([^"]*)"', f.read()):
-                    for value in re.findall(r"'\$\{(.*?)\}'", handler):
-                        self.assertRegex(value, r"^escapeJsAttr\(.*\)$", os.path.basename(path))
+    def test_the_nonce_is_new_every_time(self):
+        client = self.client()
+        policies = {client.get("/login").headers["Content-Security-Policy"] for _ in range(5)}
+        self.assertEqual(len(policies), 5)
+
+    def test_an_answer_without_a_page_allows_no_inline_script(self):
+        policy = self.client().get("/nothing-here").headers["Content-Security-Policy"]
+        self.assertIn("script-src 'self';", policy)
+
+    def test_no_inline_handler_is_left(self):
+        """The policy blocks them, so such a button would do nothing."""
+        for name, text in sources():
+            text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+            self.assertEqual(re.findall(r"\son[a-z]+=[\"'][^\"']*", text), [], name)
+            self.assertNotIn("javascript:", text, name)
+
+    def test_every_action_a_button_names_exists_on_its_page(self):
+        for name, text in sources():
+            for kind, action in re.findall(r'data-(click|change|focusout|submit)="(\w+)"', text):
+                with self.subTest(page=name, action=action):
+                    registered = re.findall(rf"onEvent\('{kind}', (\w+);?|onEvent\('{kind}', \{{(.*?)\}}\);", text, re.S)
+                    self.assertTrue(registered, "no onEvent() for it")
+                    self.assertRegex(text, rf"\b{action}\b\s*[,:}}]")
+
+    def test_values_in_data_attributes_are_escaped(self):
+        for name, text in sources():
+            for value in re.findall(r'data-[\w-]+="\$\{(.*?)\}"', text):
+                self.assertRegex(value, r"^(escapeHtml\(.*\)|\w+\.id)$", name)
 
 
 class CasePage(WebTestCase):

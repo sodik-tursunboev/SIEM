@@ -8,7 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
-<script>(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
+<script nonce="{{ csp_nonce }}">(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
 <style>
   .chain-card {
     border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px;
@@ -43,7 +43,7 @@
     </div>
     <div class="filterbar">
       <label>Status</label>
-      <select id="f-status" onchange="loadChains()">
+      <select id="f-status" data-change="loadChains">
         <option value="">All</option>
         <option selected>Active</option>
         <option>Reviewed</option>
@@ -56,7 +56,7 @@
 </main>
 <footer>Mini SIEM · Attack Chain Correlation</footer>
 
-<script>
+<script nonce="{{ csp_nonce }}">
 const CAN_ACT = {{ 'true' if current_role in ('Analyst', 'Admin') else 'false' }};
 let EXPANDED_ID = null;
 
@@ -74,15 +74,13 @@ async function toggleChain(id){
   await loadChains();
 }
 
-async function dismissChain(id, event){
-  event.stopPropagation();
+async function dismissChain(id){
   if (!confirm('Dismiss this chain as a false positive / reviewed noise?')) return;
   await fetch(`/api/chains/${id}/dismiss`, {method: 'POST'});
   await loadChains();
 }
 
-async function createCaseFromChain(id, event){
-  event.stopPropagation();
+async function createCaseFromChain(id){
   if (!confirm('Create a case from this chain? All its alerts will be attached as evidence.')) return;
   const r = await fetch(`/api/chains/${id}/create-case`, {method: 'POST'});
   const data = await r.json();
@@ -113,7 +111,7 @@ async function loadChains(){
     const isOpen = EXPANDED_ID === c.id;
 
     html += `<div class="chain-card">
-      <div class="chain-header" onclick="toggleChain(${c.id})">
+      <div class="chain-header" data-click="toggleChain" data-arg="${c.id}">
         <div>
           <span class="chain-entity">${escapeHtml(c.entity_type)}: ${escapeHtml(c.entity_value)}</span>
           <span class="status-pill status-${statusClass(c.status)}" style="margin-left:8px;">${escapeHtml(c.status)}</span>
@@ -123,8 +121,8 @@ async function loadChains(){
         </div>
         ${CAN_ACT && c.status === 'Active' ? `
         <div style="display:flex; gap:6px;">
-          <button class="btn btn-primary" onclick="createCaseFromChain(${c.id}, event)">Create Case</button>
-          <button class="btn btn-reset" onclick="dismissChain(${c.id}, event)">Dismiss</button>
+          <button class="btn btn-primary" data-click="createCaseFromChain" data-arg="${c.id}">Create Case</button>
+          <button class="btn btn-reset" data-click="dismissChain" data-arg="${c.id}">Dismiss</button>
         </div>` : ''}
       </div>
       <div class="chain-detail ${isOpen ? 'open' : ''}">
@@ -142,6 +140,13 @@ async function loadChains(){
   }
   container.innerHTML = html;
 }
+
+onEvent('click', {
+  toggleChain: el => toggleChain(Number(el.dataset.arg)),
+  createCaseFromChain: el => createCaseFromChain(el.dataset.arg),
+  dismissChain: el => dismissChain(el.dataset.arg),
+});
+onEvent('change', {loadChains});
 
 loadChains();
 setInterval(loadChains, 10000);

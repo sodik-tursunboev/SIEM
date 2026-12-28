@@ -8,7 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script src="{{ url_for('static', filename='utils.js') }}"></script>
-<script>(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
+<script nonce="{{ csp_nonce }}">(function(){ document.documentElement.setAttribute('data-theme', localStorage.getItem('siem-theme') || 'dark'); })();</script>
 <style>
   .status-pill.status-Open { background:rgba(76,141,255,.13); color:var(--info); border:1px solid rgba(76,141,255,.35); }
   .status-pill.status-In-Progress { background:rgba(255,165,61,.13); color:var(--warn); border:1px solid rgba(255,165,61,.35); }
@@ -56,7 +56,7 @@
           <input type="text" id="ev-reference" placeholder="Alert/Log ID (if applicable)" class="meta-select" style="flex:1;">
         </div>
         <textarea id="ev-description" rows="2" placeholder="Description of this evidence..." class="meta-select" style="width:100%; resize:vertical;"></textarea>
-        <button class="btn btn-primary" style="margin-top:6px;" onclick="addEvidence()">Add Evidence</button>
+        <button class="btn btn-primary" style="margin-top:6px;" data-click="addEvidence">Add Evidence</button>
       </div>
       {% endif %}
     </div>
@@ -68,7 +68,7 @@
       <div style="margin-top:12px; border-top:1px solid var(--border); padding-top:12px;">
         <label class="field-label">Add note</label>
         <textarea id="note-text" rows="2" placeholder="What did you find? What's next?" class="meta-select" style="width:100%; resize:vertical;"></textarea>
-        <button class="btn btn-primary" style="margin-top:6px;" onclick="addNote()">Add Note</button>
+        <button class="btn btn-primary" style="margin-top:6px;" data-click="addNote">Add Note</button>
       </div>
       {% endif %}
     </div>
@@ -78,7 +78,7 @@
     <div class="panel-title">Resolution</div>
     {% if current_role in ('Analyst', 'Admin') %}
     <textarea id="resolution-text" rows="3" placeholder="Root cause, actions taken, and outcome - filled in when closing the case." class="meta-select" style="width:100%; resize:vertical;"></textarea>
-    <button class="btn btn-primary" style="margin-top:8px;" onclick="saveResolution()">Save Resolution</button>
+    <button class="btn btn-primary" style="margin-top:8px;" data-click="saveResolution">Save Resolution</button>
     <span id="resolution-saved" style="display:none; color:var(--signal); font-family:var(--mono); font-size:11px; margin-left:10px;">Saved.</span>
     {% else %}
     <div id="resolution-readonly" class="panel-sub">No resolution recorded yet.</div>
@@ -88,7 +88,7 @@
 </main>
 <footer>Mini SIEM · {{ case_number }}</footer>
 
-<script>
+<script nonce="{{ csp_nonce }}">
 // From the address bar: without the encoding "..\\..\\users" would send a note
 // to another route of this app.
 const CASE_API = '/api/cases/' + encodeURIComponent({{ case_number|tojson }});
@@ -172,17 +172,17 @@ function renderHeader(c){
     <div style="display:flex; gap:20px; flex-wrap:wrap; align-items:center; font-family:var(--mono); font-size:12px;">
       <div>
         <div class="field-label">Status</div>
-        ${CAN_EDIT ? `<select class="meta-select" onchange="updateField('status', this.value)">${statusOptions}</select>`
+        ${CAN_EDIT ? `<select class="meta-select" data-change="updateField" data-arg="status">${statusOptions}</select>`
                    : `<span class="status-pill status-${statusClass(c.status)}">${escapeHtml(c.status)}</span>`}
       </div>
       <div>
         <div class="field-label">Priority</div>
-        ${CAN_EDIT ? `<select class="meta-select" onchange="updateField('priority', this.value)">${priorityOptions}</select>`
+        ${CAN_EDIT ? `<select class="meta-select" data-change="updateField" data-arg="priority">${priorityOptions}</select>`
                    : `<span class="sev sev-${c.priority}">${escapeHtml(c.priority)}</span>`}
       </div>
       <div>
         <div class="field-label">Assigned</div>
-        ${CAN_EDIT ? `<select class="meta-select" id="assign-select" onchange="updateField('assigned_to', this.value)"></select>`
+        ${CAN_EDIT ? `<select class="meta-select" id="assign-select" data-change="updateField" data-arg="assigned_to"></select>`
                    : `<span>${escapeHtml(c.assigned_to) || '-'}</span>`}
       </div>
       <div><div class="field-label">Created</div><span>${fmtTime(c.created_at)} by ${escapeHtml(c.created_by)||'-'}</span></div>
@@ -231,6 +231,9 @@ async function loadCase(){
     if (ro) ro.textContent = data.case.resolution || 'No resolution recorded yet.';
   }
 }
+
+onEvent('click', {addEvidence, addNote, saveResolution});
+onEvent('change', {updateField: el => updateField(el.dataset.arg, el.value)});
 
 loadCase();
 </script>
