@@ -177,6 +177,7 @@ class DeliveryTests(ForwarderCase):
 
 
 REAL_RUN = forwarder._run_powershell_json
+POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 
 
 class ContentTests(ForwarderCase):
@@ -188,22 +189,30 @@ class ContentTests(ForwarderCase):
         return self.sent[before] if len(self.sent) > before else None
 
     def test_a_control_character_does_not_empty_the_event(self):
-        for character in ("\x01", "&#x1;", "&#27;"):
-            event = self.forward(4688, text=xml(SubjectUserName="eve", CommandLine=f"mimikatz {character}"))
+        for character in ("\x01", "&#x1;", "&#27;", "&#xD800;", "&#65535;", "\ufffe"):
+            event = self.forward(4688, text=xml(SubjectUserName="eve", CommandLine=f"mimikatz &gt; {character}"))
             self.assertEqual(event["user"], "eve")
-            self.assertIn("mimikatz", event["message"])
+            self.assertIn("CommandLine=mimikatz >", event["message"])
 
     def test_words_in_a_command_cannot_hide_it(self):
         event = self.forward(4688, CommandLine='powershell -c "mimikatz # Get-WinEvent -FilterHashtable"')
         self.assertIn("mimikatz", event["message"])
 
+    @patch.object(forwarder, "_powershell_path", lambda: POWERSHELL, create=True)
     def test_the_forwarders_own_polls_are_still_filtered(self):
         for last in (0, 4711):
             for channel in ("Security", "Microsoft-Windows-Sysmon/Operational"):
                 command = forwarder._poll_command(channel, "2026-12-28T10:00:00.123456+01:00", last)
                 own = subprocess.list2cmdline(forwarder._powershell_args(command))
-                self.assertIsNone(self.forward(4688, CommandLine=own))
-                self.assertIsNotNone(self.forward(4688, CommandLine=own[:-1] + '; mimikatz"'))
+                for image in (POWERSHELL, POWERSHELL.replace("System32", "SysWOW64")):
+                    self.assertIsNone(self.forward(4688, NewProcessName=image, CommandLine=own))
+                for image, line in ((POWERSHELL, own[:-1] + '; mimikatz"'),
+                                    (POWERSHELL, own.replace(f"$last={last};", "$last=" + "9" * 5000 + "; mimikatz;")),
+                                    (r"C:\Temp\powershell.exe", own)):
+                    self.assertIsNotNone(self.forward(4688, NewProcessName=image, CommandLine=line))
+
+    def test_a_huge_user_name_does_not_get_the_event_refused(self):
+        self.assertEqual(len(self.forward(4625, TargetUserName="\u4e00" * 32000)["user"]), 256)
 
     def test_a_file_name_or_port_cannot_hide_an_event(self):
         self.channel = ("Sysmon", "Microsoft-Windows-Sysmon/Operational")

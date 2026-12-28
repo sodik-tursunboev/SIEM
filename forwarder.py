@@ -64,6 +64,7 @@ it can't reach it or the key is wrong.
 """
 
 import base64
+import html
 import ipaddress
 import os
 import re
@@ -164,12 +165,6 @@ COMMAND_EVENT_IDS = {4688, 7045}
 USERS_SID = "S-1-5-32-545"
 _created_accounts = {}   # SID -> name, from the 4720 events seen so far
 
-# Characters XML 1.0 does not allow, raw or as &#1;. Windows writes them into
-# ToXml() anyway, and the parser then refuses the whole event.
-_NOT_XML = re.compile(
-    "[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]"
-    "|&#(?:x0*(?:[0-8bcef]|1[0-9a-f])|0*(?:[0-8]|1[124-9]|2[0-9]|3[01]));", re.IGNORECASE)
-
 _NS = "{http://schemas.microsoft.com/win/2004/08/events/event}"
 
 
@@ -178,7 +173,7 @@ def _extract_fields(xml_text):
     into a plain dict, e.g. {'CommandLine': '...', 'TargetUserName': '...'}."""
     fields = {}
     try:
-        root = ET.fromstring(_NOT_XML.sub("\ufffd", xml_text))
+        root = ET.fromstring(xml_text)
         event_data = root.find(f"{_NS}EventData")
         if event_data is not None:
             for data in event_data.findall(f"{_NS}Data"):
@@ -189,8 +184,12 @@ def _extract_fields(xml_text):
         for data in root.findall(f"{_NS}UserData//*"):
             if len(data) == 0:
                 fields[data.tag.rsplit("}", 1)[-1]] = (data.text or "").strip()
-    except ET.ParseError as e:
-        say(f"[EVENT ERROR] Sending an event without its fields, could not read its XML: {e}")
+    except (ET.ParseError, ValueError):
+        # Windows writes control characters into the XML although XML does not
+        # allow them, and the parser refuses the whole event for one of them.
+        # An attacker can put one in a command line, so read the fields anyway.
+        for name, value in re.findall(r"<Data Name=['\"]([^'\"]+)['\"]>([^<]*)</Data>", xml_text):
+            fields[name] = html.unescape(value).strip()
     return fields
 
 
@@ -368,10 +367,13 @@ def _is_self_generated_noise(fields: dict, out_event_type: str) -> bool:
     forwarder watching itself and then forwarding what it saw, which
     floods real telemetry with self-referential noise instead of
     filtering it before it ever reaches the SIEM."""
-    # Only the exact command: looking for "Get-WinEvent" anywhere in it let an
-    # attacker hide any command by adding those words as a comment.
+    # Only the exact command, run by the real PowerShell: looking for
+    # "Get-WinEvent" anywhere in it let an attacker hide any command by adding
+    # those words as a comment, and a program can be started with any text as
+    # its command line.
     command_line = (fields.get("CommandLine") or "")
-    if "Get-WinEvent" in command_line and _is_own_poll(command_line):
+    image = fields.get("NewProcessName") or fields.get("Image") or ""
+    if "Get-WinEvent" in command_line and _is_own_poll(image, command_line):
         return True  # this IS the forwarder's own polling command being logged
 
     target_filename = (fields.get("TargetFilename") or "").rsplit("\\", 1)[-1]
@@ -386,12 +388,15 @@ def _is_self_generated_noise(fields: dict, out_event_type: str) -> bool:
     return False
 
 
-def _is_own_poll(command_line):
+def _is_own_poll(image, command_line):
+    # A 32-bit Python gets the SysWOW64 copy when it asks for System32.
+    if image.lower().replace("\\syswow64\\", "\\system32\\") != _powershell_path().lower():
+        return False
     own = subprocess.list2cmdline(_powershell_args("COMMAND"))[:-len("COMMAND")]
     if not command_line.lower().startswith(own.lower()):
         return False
     command = command_line[len(own):].strip('"')
-    values = re.match(r"\$ErrorActionPreference='SilentlyContinue'; \$last=(\d+); ", command)
+    values = re.match(r"\$ErrorActionPreference='SilentlyContinue'; \$last=(\d{1,20}); ", command)
     start = re.search(r"StartTime='([0-9T:.+-]+)'", command)
     return bool(values) and any(
         command == _poll_command(channel, start.group(1) if start else "", int(values.group(1)))
@@ -468,7 +473,7 @@ def _poll_channel(friendly_name, channel, last_start_iso, last_max_record_id):
                 "source": friendly_name,
                 "event_id": out_event_id,
                 "event_type": out_event_type,
-                "user": _event_user(out_event_id, fields),
+                "user": _event_user(out_event_id, fields)[:256],  # a huge one would be refused by the SIEM
                 "source_ip": _clean_ip(_first_present(fields, IP_FIELD_CANDIDATES)),
                 "host": platform.node(),
                 "message": (_delay_note(time_created) + _build_message(fields))[:cap],
