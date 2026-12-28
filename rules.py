@@ -51,6 +51,19 @@ def _now():
     return datetime.utcnow().isoformat()
 
 
+def _user_key(user) -> str:
+    """Windows treats Bob, BOB and LAB\\bob as one account and logs a failed
+    logon with the name exactly as it was typed, so compare a common form.
+    Empty when there is no real name: such events are not "the same user"."""
+    name = str(user or "").rsplit("\\", 1)[-1].split("@", 1)[0].strip().casefold()
+    return "" if name in ("-", "unknown") else name
+
+
+def _ip_key(ip) -> str:
+    """IPv4 written as itself or as IPv4-mapped IPv6 is one address."""
+    return str(ip or "").strip().lower().removeprefix("::ffff:")
+
+
 def _is_sysmon(log: dict, name: str) -> bool:
     """collector.py labels a Sysmon event 'Sysmon_DnsQuery', forwarder.py
     'SysmonDnsQuery'. Same event, so rules must accept both spellings."""
@@ -81,15 +94,18 @@ def rule_brute_force(new_log: dict):
         return None
 
     recent = db.get_logs_since(minutes=5)
-    same_user = [
-        l for l in recent
-        if l["event_id"] == EVENT_FAILED_LOGON and l["user"] == new_log["user"]
-    ]
+    user, ip = _user_key(new_log["user"]), _ip_key(new_log["source_ip"])
+    same_user = []
+    if user:
+        same_user = [
+            l for l in recent
+            if l["event_id"] == EVENT_FAILED_LOGON and _user_key(l["user"]) == user
+        ]
     same_ip = []
-    if new_log["source_ip"]:
+    if ip:
         same_ip = [
             l for l in recent
-            if l["event_id"] == EVENT_FAILED_LOGON and l["source_ip"] == new_log["source_ip"]
+            if l["event_id"] == EVENT_FAILED_LOGON and _ip_key(l["source_ip"]) == ip
         ]
 
     base = {
@@ -133,6 +149,21 @@ def rule_account_lockout(new_log: dict):
     }
 
 
+def _group_change(new_log: dict) -> tuple:
+    """(member, group) of a 4732 event. In that event TargetUserName is the
+    GROUP, and the forwarder reports it as the user, so taking new_log["user"]
+    as the account blamed "Administrators" and even queued it for disabling.
+    For a local account Windows leaves the member name empty: "UNKNOWN"."""
+    message = new_log.get("message") or ""
+    user = str(new_log["user"] or "")
+    group = re.search(r"(?:^|\| )TargetUserName=([^|\r\n]*)|Group Name:[ \t]*([^\r\n]*)", message)
+    group = (group.group(1) or group.group(2) or "").strip() if group else ""
+    if message.find("TargetUserName=") >= 0:
+        member = re.search(r"(?:^|\| )MemberName=(?:CN=)?([^|,\r\n]*)", message, re.IGNORECASE)
+        user = member.group(1).strip() if member else ""
+    return (user if user not in ("", "-") else "UNKNOWN"), group
+
+
 def rule_new_admin_account(new_log: dict):
     """New user created and immediately added to an admin group = classic
     privilege-escalation / persistence technique."""
@@ -140,20 +171,22 @@ def rule_new_admin_account(new_log: dict):
         return None
 
     if new_log["event_id"] == EVENT_USER_ADDED_TO_ADMIN_GROUP:
-        recent = db.get_logs_since(minutes=10)
-        was_just_created = any(
-            l["event_id"] == EVENT_NEW_USER_CREATED and l["user"] == new_log["user"]
-            for l in recent
-        )
+        user, group = _group_change(new_log)
+        if group.lower() == "users":
+            return None  # Windows puts every new account in the ordinary Users group
+        created = [l for l in db.get_logs_since(minutes=10) if l["event_id"] == EVENT_NEW_USER_CREATED]
+        if not _user_key(user):
+            user = next((l["user"] for l in reversed(created) if l["host"] == new_log["host"]), user)
+        was_just_created = _user_key(user) in {_user_key(l["user"]) for l in created} - {""}
         severity = "Critical" if was_just_created else "Medium"
-        desc = (f"User '{new_log['user']}' was added to an administrative group"
+        desc = (f"User '{user}' was added to " + (f"the group '{group}'" if group else "an administrative group")
                 + (" shortly after being created — possible persistence technique."
                    if was_just_created else "."))
         return {
             "rule_name": "Privilege Escalation - Admin Group Change",
             "severity": severity,
             "description": desc,
-            "related_user": new_log["user"],
+            "related_user": user,
             "related_ip": new_log["source_ip"],
             # T1136.001 covers the account creation step; T1098 covers the
             # group-membership change itself, which is what this rule fires on.
@@ -320,17 +353,22 @@ def rule_password_spray(new_log: dict):
     recent = db.get_logs_since(minutes=10)
     same_ip_attempts = [
         l for l in recent
-        if l["event_id"] == EVENT_FAILED_LOGON and l["source_ip"] == new_log["source_ip"]
+        if l["event_id"] == EVENT_FAILED_LOGON and _ip_key(l["source_ip"]) == _ip_key(new_log["source_ip"])
     ]
-    distinct_users = {l["user"] for l in same_ip_attempts if l["user"]}
+    distinct_users = {_user_key(l["user"]) for l in same_ip_attempts} - {""}
 
     if len(distinct_users) >= 4:
+        # Every further attempt raises another alert, so naming all accounts
+        # each time would let one spray of 10,000 names fill the database.
+        listed = ", ".join(sorted(distinct_users)[:10])
+        if len(distinct_users) > 10:
+            listed += f" and {len(distinct_users) - 10} more"
         return {
             "rule_name": "Password Spray - Multiple Accounts, Same Source",
             "severity": "High",
             "description": f"{len(distinct_users)} different accounts had failed logons "
                             f"from IP '{new_log['source_ip']}' within 10 minutes: "
-                            f"{', '.join(sorted(distinct_users))}.",
+                            f"{listed}.",
             "related_user": new_log["user"],
             "related_ip": new_log["source_ip"],
             "mitre_id": "T1110.003",
@@ -413,8 +451,9 @@ def rule_siem_login_brute_force(new_log: dict):
     def is_failed_siem_login(l):
         return l["event_id"] == EVENT_SIEM_LOGIN_FAILED
 
-    same_user = [l for l in recent if is_failed_siem_login(l) and new_log["user"] and l["user"] == new_log["user"]]
-    same_ip = [l for l in recent if is_failed_siem_login(l) and new_log["source_ip"] and l["source_ip"] == new_log["source_ip"]]
+    user, ip = _user_key(new_log["user"]), _ip_key(new_log["source_ip"])
+    same_user = [l for l in recent if is_failed_siem_login(l) and user and _user_key(l["user"]) == user]
+    same_ip = [l for l in recent if is_failed_siem_login(l) and ip and _ip_key(l["source_ip"]) == ip]
 
     base = {
         "related_user": new_log["user"], "related_ip": new_log["source_ip"],
@@ -433,6 +472,10 @@ def rule_siem_login_brute_force(new_log: dict):
     return None
 
 
+# Whole words, so an account called "marc4" does not make AES tickets look weak.
+WEAK_TICKET_RE = re.compile(r"\b(?:0x17|rc4)\b", re.IGNORECASE)
+
+
 def rule_kerberoasting(new_log: dict):
     """Kerberoasting: an attacker requests Kerberos service tickets (TGS)
     for service accounts, then cracks the ticket offline to recover the
@@ -445,19 +488,17 @@ def rule_kerberoasting(new_log: dict):
     if new_log["event_id"] != EVENT_KERBEROS_TGS_REQUEST:
         return None
 
-    message = (new_log.get("message") or "").lower()
-    if "0x17" not in message and "rc4" not in message:
+    if not WEAK_TICKET_RE.search(new_log.get("message") or ""):
         return None  # AES-encrypted tickets (0x11/0x12) are the modern default and not roastable
 
     recent = db.get_logs_since(minutes=10)
 
     def is_weak_tgs_request(l):
-        if l["event_id"] != EVENT_KERBEROS_TGS_REQUEST:
-            return False
-        m = (l.get("message") or "").lower()
-        return "0x17" in m or "rc4" in m
+        return (l["event_id"] == EVENT_KERBEROS_TGS_REQUEST
+                and WEAK_TICKET_RE.search(l.get("message") or ""))
 
-    same_user = [l for l in recent if is_weak_tgs_request(l) and new_log["user"] and l["user"] == new_log["user"]]
+    user = _user_key(new_log["user"])
+    same_user = [l for l in recent if is_weak_tgs_request(l) and user and _user_key(l["user"]) == user]
 
     if len(same_user) >= 3:
         return {
@@ -500,8 +541,9 @@ def rule_discovery_burst(new_log: dict):
         return None
 
     recent = db.get_logs_since(minutes=5)
+    user = _user_key(new_log["user"])
     same_user = [l for l in recent if l["event_id"] == EVENT_PROCESS_CREATED
-                 and new_log["user"] and l["user"] == new_log["user"]]
+                 and user and _user_key(l["user"]) == user]
     distinct_commands = {discovery_command(l) for l in same_user} - {None}
 
     if len(distinct_commands) >= 4:

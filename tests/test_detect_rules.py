@@ -121,6 +121,10 @@ class Masquerading(DetectionTestCase):
         self.assertSilent("Process Masquerading", process("svchost.exe", image=r"C:\Windows\SysWOW64\svchost.exe"))
         self.assertSilent("Process Masquerading", process("x", image=r"C:\tools\notsvchost.exe"))
 
+    def test_event_without_a_process_field_is_judged_by_its_text(self):
+        event = {**process("x"), "message": r"C:\Temp\svchost.exe -k a"}
+        self.assertFires("Process Masquerading", event)
+
 
 class OfficeChild(DetectionTestCase):
     WORD = r"C:\Program Files\Microsoft Office\root\WINWORD.EXE"
@@ -133,6 +137,38 @@ class OfficeChild(DetectionTestCase):
                 f"\tCreator Process Name:\t{self.WORD}\r\n\tProcess Command Line:\tcmd.exe /c calc\r\n")
         self.assertFires("Office -> Shell", local_event(4688, ["S", "bob"], text))
         self.assertSilent("Office -> Shell", process("cmd.exe /c calc"))
+
+
+class LogonCounting(DetectionTestCase):
+    def test_changing_the_case_or_form_of_the_name_does_not_reset_the_count(self):
+        names = ["bob", "BOB", "Bob ", "LAB\\bob", "bob@lab.local"]
+        self.assertFires("Failed Logons (User)", *[failed_logon(n, "") for n in names])
+
+    def test_one_account_in_several_spellings_is_not_a_spray(self):
+        self.assertSilent("Password Spray", *[failed_logon(n) for n in ("bob", "BOB", "Bob", "bOB")])
+
+    def test_events_without_a_name_are_not_one_user(self):
+        self.assertSilent("Failed Logons (User)", *[failed_logon("", f"198.51.100.{i}") for i in range(6)])
+
+    def test_mapped_ipv6_and_ipv4_are_one_source(self):
+        ips = ["203.0.113.9", "::ffff:203.0.113.9"] * 3
+        self.assertFires("Failed Logons (Source IP)", *[failed_logon(f"u{i}", ip) for i, ip in enumerate(ips)])
+
+    def test_threshold_is_still_five(self):
+        self.assertSilent("Brute Force", *[failed_logon("bob")] * 4)
+        self.assertFires("Brute Force", failed_logon("bob"))
+
+    def test_spray_description_stays_bounded(self):
+        alerts = self.feed(*[failed_logon(f"user{i:03d}") for i in range(60)])
+        spray = next(a for a in alerts if "Password Spray" in a["rule_name"])
+        self.assertIn("60 different accounts", spray["description"])
+        self.assertLess(len(spray["description"]), 400)
+
+    def test_kerberoasting_ignores_aes_tickets_of_a_user_called_marc4(self):
+        def ticket(user, enc):
+            return forwarded("Security", 4769, TargetUserName=user, TicketEncryptionType=enc)
+        self.assertSilent("Kerberoasting", *[ticket("marc4", "0x12")] * 4)
+        self.assertFires("Kerberoasting", ticket("bob", "0x17"), ticket("BOB", "0x17"), ticket("bob", "0x17"))
 
 
 if __name__ == "__main__":
