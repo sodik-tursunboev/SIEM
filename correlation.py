@@ -23,44 +23,64 @@ mirrors how the SOAR playbooks in this app work too: flag and queue,
 require a human before anything more happens.
 """
 
+import threading
 from datetime import datetime, timedelta
 
 import database as db
 
+# The collector, the syslog listener and the web server all create alerts, and
+# two of them at once would each start a chain for the same attack.
+_lock = threading.Lock()
+
+
+def _entities(alert: dict) -> list:
+    """The account and the address an alert is about, in one common form. A
+    failed logon says "bob", a Sysmon event of the same person "LAB\\bob".
+    Placeholders are left out: they would tie unrelated events together."""
+    user = str(alert.get("related_user") or "").rsplit("\\", 1)[-1].split("@", 1)[0].strip().lower()
+    ip = str(alert.get("related_ip") or "").strip().lower().removeprefix("::ffff:")
+    return [e for e, placeholders in ((("user", user), ("", "-", "unknown")),
+                                      (("ip", ip), ("", "-", "::1", "127.0.0.1"))) if e[1] not in placeholders]
+
 
 def check_correlation(alert: dict):
     """Called right after every alert is created. Looks at whether this
-    alert plus recent alerts for the same entity add up to a chain, and
-    if so, creates or extends one. Returns the chain_id if a chain was
+    alert plus recent alerts for the same user or address add up to a chain,
+    and if so, creates or extends one. Returns the chain_id if a chain was
     touched, None otherwise (the common case - most alerts are isolated)."""
-    if alert.get("related_user"):
-        entity_type, entity_value = "user", alert["related_user"]
-    elif alert.get("related_ip"):
-        entity_type, entity_value = "ip", alert["related_ip"]
-    else:
-        return None  # nothing to correlate against
+    touched = None
+    with _lock:
+        for entity_type, entity_value in _entities(alert):
+            touched = _correlate(alert, entity_type, entity_value, touched) or touched
+    return touched
 
+
+def _correlate(alert: dict, entity_type: str, entity_value: str, user_chain):
     since_dt = datetime.utcnow() - timedelta(minutes=db.CHAIN_CORRELATION_WINDOW_MINUTES)
     since = since_dt.isoformat()
 
-    recent_alerts = db.get_alerts_for_entity(entity_type, entity_value, since)
-    # recent_alerts already includes this alert if it was inserted before
-    # this call, but don't rely on that - build the distinct-rule set
-    # explicitly from recent_alerts plus this one, so it's correct either way.
-    distinct_rules = {a["rule_name"] for a in recent_alerts}
-    distinct_rules.add(alert["rule_name"])
+    recent = db.get_rules_for_entity(entity_type, entity_value, since)
+    # recent already includes this alert if it was inserted before this call,
+    # but don't rely on that - build the distinct-rule set explicitly from
+    # recent plus this one, so it's correct either way.
+    distinct_rules = {rule for rule, _, _ in recent} | {alert["rule_name"]}
 
     if len(distinct_rules) < db.CHAIN_CORRELATION_THRESHOLD:
         return None  # not enough distinct attack stages yet to call this a chain
 
+    if user_chain:
+        # One person at one address: the chain of the user already tells it.
+        users = {dict(_entities({"related_user": u})).get("user") for _, *pair in recent for u in pair}
+        if len(users - {None}) < 2:
+            return None
+
     chain = db.find_active_chain(entity_type, entity_value, since)
     if not chain:
-        first_seen = min([a["timestamp"] for a in recent_alerts] + [alert["timestamp"]])
-        chain_id = db.create_chain(entity_type, entity_value, first_seen)
         # Backfill: pull in every alert that's part of the pattern, not
         # just the one that happened to cross the threshold.
-        for a in recent_alerts:
-            db.add_alert_to_chain(chain_id, a["id"], a["timestamp"])
+        recent_alerts = db.get_alerts_for_entity(entity_type, entity_value, since) + [alert]
+        chain_id = db.create_chain(entity_type, entity_value, min(a["timestamp"] for a in recent_alerts))
+        db.add_alerts_to_chain(chain_id, recent_alerts)
     else:
         chain_id = chain["id"]
 
@@ -77,6 +97,7 @@ from flask import Blueprint, jsonify, render_template, session, request
 import auth
 
 bp = Blueprint("correlation", __name__)
+_case_lock = threading.Lock()
 
 
 def _enrich_chain(chain: dict) -> dict:
@@ -128,6 +149,11 @@ def api_dismiss_chain(chain_id):
 @bp.route("/api/chains/<int:chain_id>/create-case", methods=["POST"])
 @auth.role_required("Analyst")
 def api_create_case_from_chain(chain_id):
+    with _case_lock:  # a double click must not open two cases
+        return _create_case_from_chain(chain_id)
+
+
+def _create_case_from_chain(chain_id):
     chain = db.get_chain(chain_id)
     if not chain:
         return jsonify({"error": "Chain not found."}), 404

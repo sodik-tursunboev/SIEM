@@ -248,6 +248,7 @@ def init_db():
         "logs_user_event ON logs (user, event_id)",
         "alerts_user_time ON alerts (related_user, timestamp)",
         "alerts_ip_time ON alerts (related_ip, timestamp)",
+        "alerts_time ON alerts (timestamp)",
         "login_attempts_time ON login_attempts (timestamp)",
     ):
         cur.execute(f"CREATE INDEX IF NOT EXISTS {index}")
@@ -624,18 +625,55 @@ def is_username_locked(username: str) -> bool:
 CHAIN_CORRELATION_WINDOW_MINUTES = 60
 CHAIN_CORRELATION_THRESHOLD = 3   # distinct rule_names for one entity = a chain
 
+def _same_user_sql(column: str, user: str) -> tuple:
+    """(condition, parameters) for "bob" that also finds LAB\\bob, BOB and
+    bob@lab.local: a failed logon, a process and a Kerberos ticket name the
+    same account in different forms."""
+    return f"instr('\\' || lower(trim({column})) || '@', ?) > 0", [f"\\{user.lower()}@"]
+
+
+def _connection_for(name: str):
+    """SQLite's own lower() only knows ASCII letters. For any other name use
+    Python's, which is slower but makes OLAF and olaf with an umlaut equal."""
+    conn = get_connection()
+    if not name.isascii():
+        conn.create_function("lower", 1, lambda text: None if text is None else str(text).lower())
+    return conn
+
+
+def _same_ip_sql(column: str, ip: str) -> tuple:
+    """The same for an address and its ::ffff: form."""
+    return f"replace(lower({column}), '::ffff:', '') = ?", [ip.lower().replace("::ffff:", "")]
+
+
+def _entity_sql(entity_type: str, entity_value: str) -> tuple:
+    return (_same_user_sql("related_user", entity_value) if entity_type == "user"
+            else _same_ip_sql("related_ip", entity_value))
+
+
 def get_alerts_for_entity(entity_type: str, entity_value: str, since: str):
     """All alerts touching this user or IP since the given ISO timestamp -
-    the raw material correlation checks against to decide if multiple
-    alerts add up to one coordinated attack."""
-    column = "related_user" if entity_type == "user" else "related_ip"
-    conn = get_connection()
+    the raw material of an attack chain."""
+    condition, params = _entity_sql(entity_type, entity_value)
+    conn = _connection_for(entity_value)
     rows = conn.execute(
-        f"SELECT * FROM alerts WHERE {column} = ? AND timestamp >= ? ORDER BY timestamp ASC",
-        (entity_value, since)
+        f"SELECT * FROM alerts WHERE timestamp >= ? AND {condition} ORDER BY timestamp ASC", (since, *params)
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def get_rules_for_entity(entity_type: str, entity_value: str, since: str) -> list:
+    """(rule name, one of its users, another one) for the same alerts, without
+    loading them: correlation asks this for every alert of a flood."""
+    condition, params = _entity_sql(entity_type, entity_value)
+    conn = _connection_for(entity_value)
+    rows = conn.execute(
+        f"SELECT rule_name, MIN(related_user), MAX(related_user) FROM alerts "
+        f"WHERE timestamp >= ? AND {condition} GROUP BY rule_name", (since, *params)
+    ).fetchall()
+    conn.close()
+    return [tuple(r) for r in rows]
 
 
 def find_active_chain(entity_type: str, entity_value: str, since: str):
@@ -665,6 +703,20 @@ def create_chain(entity_type: str, entity_value: str, first_seen: str) -> int:
     conn.commit()
     conn.close()
     return chain_id
+
+
+def add_alerts_to_chain(chain_id: int, alerts: list):
+    """Many at once, in one transaction: one at a time took 27 seconds for the
+    20,000 alerts of a brute force, and detection waited for it."""
+    conn = get_connection()
+    conn.executemany("INSERT OR IGNORE INTO chain_alerts (chain_id, alert_id) VALUES (?, ?)",
+                     [(chain_id, a["id"]) for a in alerts])
+    conn.execute(
+        "UPDATE attack_chains SET last_seen = MAX(last_seen, ?), "
+        "alert_count = (SELECT COUNT(*) FROM chain_alerts WHERE chain_id = ?) WHERE id = ?",
+        (max(a["timestamp"] for a in alerts), chain_id, chain_id))
+    conn.commit()
+    conn.close()
 
 
 def add_alert_to_chain(chain_id: int, alert_id: int, timestamp: str):
@@ -906,8 +958,7 @@ def get_logs_since(minutes: int, event_ids=(), event_types=(), user="", source_i
     every new event, so they say what they need and the rest of a flood stays
     in the database.
 
-    user and source_ip together mean "this account OR this address". They find
-    LAB\\bob and bob@lab for "bob", and ::ffff:192.0.2.1 for 192.0.2.1.
+    user and source_ip together mean "this account OR this address".
     limit keeps the newest ones. Use it only where every returned row counts
     towards the rule's threshold: anywhere else, an attacker could push the
     rows that matter out with harmless ones."""
@@ -924,22 +975,16 @@ def get_logs_since(minutes: int, event_ids=(), event_types=(), user="", source_i
         conditions.append("(" + " OR ".join(["substr(message, 1, ?) = ?"] * len(message_starts)) + ")")
         for text in message_starts:
             params += [len(text), text]
-    same = []
-    if user:
-        same.append("instr('\\' || lower(trim(user)) || '@', ?) > 0")
-        params.append(f"\\{user.lower()}@")
-    if source_ip:
-        same.append("replace(lower(source_ip), '::ffff:', '') = ?")
-        params.append(source_ip.lower().replace("::ffff:", ""))
-    if user and not user.isascii():  # SQLite's lower() only knows ASCII letters
-        params = params[:-len(same)]
-    elif same:
-        conditions.append(f"({' OR '.join(same)})")
+    same = ([_same_user_sql("user", user)] if user else []) + (
+        [_same_ip_sql("source_ip", source_ip)] if source_ip else [])
+    if same:
+        conditions.append(f"({' OR '.join(sql for sql, _ in same)})")
+        params += [p for _, values in same for p in values]
     # By timestamp, because sorting by id makes SQLite walk the whole table.
     sql = f"SELECT * FROM logs WHERE {' AND '.join(conditions)} ORDER BY timestamp DESC, id DESC"
     if limit:
         sql += f" LIMIT {int(limit)}"
-    conn = get_connection()
+    conn = _connection_for(user)
     rows = conn.execute(sql, params).fetchall()
     conn.close()
     return [dict(r) for r in reversed(rows)]

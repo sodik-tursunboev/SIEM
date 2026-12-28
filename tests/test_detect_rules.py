@@ -144,6 +144,10 @@ class LogonCounting(DetectionTestCase):
         names = ["bob", "BOB", "Bob ", "LAB\\bob", "bob@lab.local"]
         self.assertFires("Failed Logons (User)", *[failed_logon(n, "") for n in names])
 
+    def test_names_outside_ascii_are_counted_too(self):
+        self.assertFires("Brute Force", *[
+            forwarded("Security", 4625, TargetUserName=n) for n in ("Özge", "ÖZGE", "özge", r"LAB\Özge", "ÖzGe")])
+
     def test_one_account_in_several_spellings_is_not_a_spray(self):
         self.assertSilent("Password Spray", *[failed_logon(n) for n in ("bob", "BOB", "Bob", "bOB")])
 
