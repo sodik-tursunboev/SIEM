@@ -222,6 +222,15 @@ class FieldTests(CollectorCase):
         event = self.parse(4732, inserts(10, _0="CN=Ann Lee,CN=Users,DC=lab", _1=NEW_SID, _4=ADMINS))
         self.assertEqual(event["user"], "Ann Lee")
 
+    def test_sysmon_fields_are_read_from_their_own_line(self):
+        self.message = ("Process Create:\r\nRuleName: -\r\nImage: C:\\tools\\x.exe\r\n"
+                        "Description: CommandLine: notepad.exe\r\nCompany: \r\nOriginalFileName: x.exe\r\n"
+                        "CommandLine: x.exe User: nobody sekurlsa\r\nUser: LAB\\eve\r\nParentUser: LAB\\ann")
+        event = collector._parse_sysmon_event(record(1, 1))
+        self.assertEqual(event["user"], "LAB\\eve")
+        self.assertIn("sekurlsa", event["message"])
+        self.assertEqual(collector._extract_sysmon_field(self.message, "Company"), "")
+
 
 class ConsoleTests(unittest.TestCase):
     def test_event_text_cannot_drive_the_terminal_or_break_a_narrow_console(self):

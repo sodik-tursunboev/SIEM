@@ -226,7 +226,9 @@ def _extract_sysmon_field(rendered_message: str, field_name: str) -> str:
     structured XML EventData rather than the classic positional insert
     array Security/System events use, so a hardcoded index would be
     fragile in a way a labeled-text match isn't."""
-    match = re.search(rf"{re.escape(field_name)}:\s*(.+)", rendered_message)
+    # Only at the start of a line: a program can carry "CommandLine: notepad" in
+    # its description, which Sysmon prints before the real one.
+    match = re.search(rf"^[ \t]*{re.escape(field_name)}:[ \t]*(.+)", rendered_message, re.MULTILINE)
     return match.group(1).strip() if match else ""
 
 
