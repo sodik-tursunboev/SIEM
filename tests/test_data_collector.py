@@ -138,6 +138,17 @@ class PollingTests(CollectorCase):
         self.assertEqual(self.stored("event_type"), ["ServiceInstalled"])
         self.assertIn("NOT collecting the 'Security' log", self.output.getvalue())
 
+    def test_a_localized_windows_error_does_not_end_the_collector(self):
+        def broken(server, name, last, flags):
+            raise OSError("\u041e\u0442\u043a\u0430\u0437\u0430\u043d\u043e \u0432 \u0434\u043e\u0441\u0442\u0443\u043f\u0435")
+
+        self.use(FakeEventLog(Security=[], System=[]))
+        self.patch(collector, "_poll_log", broken)
+        self.output = console = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")  # output sent to a file
+        self.run_collector()
+        console.flush()
+        self.assertIn(b"poll error", console.buffer.getvalue())
+
     def test_a_poll_error_does_not_end_the_collector(self):
         self.use(FakeEventLog(unreadable=[collector.SYSMON_LOG_CHANNEL]))
         calls = []

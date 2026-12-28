@@ -434,7 +434,7 @@ def _poll_log(server, log_type, last_record, flags):
                     _store_record(event, lambda e: _parse_event(e, log_type), log_type)
                 newest_seen = max(newest_seen, event.RecordNumber)
     except sqlite3.OperationalError as e:
-        print(f"[COLLECTOR] Could not store a '{log_type}' event, will retry: {e}")
+        say(f"[COLLECTOR] Could not store a '{log_type}' event, will retry: {e}")
     finally:
         win32evtlog.CloseEventLog(handle)
 
@@ -474,7 +474,7 @@ def _poll_sysmon_log(server, last_record, flags, debug=False):
                     _store_record(event, lambda e: _parse_sysmon_event(e, debug=debug), "Sysmon")
                 newest_seen = max(newest_seen, event.RecordNumber)
     except sqlite3.OperationalError as e:
-        print(f"[COLLECTOR] Could not store a Sysmon event, will retry: {e}")
+        say(f"[COLLECTOR] Could not store a Sysmon event, will retry: {e}")
     finally:
         win32evtlog.CloseEventLog(handle)
 
@@ -514,7 +514,7 @@ def collect_windows_events(log_types=("Security", "System"), poll_seconds=10):
         try:
             last_record[lt] = _init_log_state(server, lt)
         except Exception as e:
-            print(f"[COLLECTOR] NOT collecting the '{lt}' log, it can't be opened: {e}")
+            say(f"[COLLECTOR] NOT collecting the '{lt}' log, it can't be opened: {e}")
             print("[COLLECTOR] Reading the Security log needs Administrator: right-click, Run as administrator.")
 
     # Sysmon is optional - not every machine has it installed. Try to open
@@ -528,7 +528,7 @@ def collect_windows_events(log_types=("Security", "System"), poll_seconds=10):
         sysmon_enabled = True
         print(f"Sysmon detected - also collecting from '{SYSMON_LOG_CHANNEL}'.")
     except Exception as e:
-        print(f"Sysmon channel not found or inaccessible ({e}) - skipping Sysmon collection. "
+        say(f"Sysmon channel not found or inaccessible ({e}) - skipping Sysmon collection. "
               f"Native Windows auditing only will be used.")
 
     while True:
@@ -536,7 +536,7 @@ def collect_windows_events(log_types=("Security", "System"), poll_seconds=10):
             try:
                 last_record[lt] = _poll_log(server, lt, last_record[lt], flags)
             except Exception as e:
-                print(f"[COLLECTOR] '{lt}' poll error (will retry next cycle): {e}")
+                say(f"[COLLECTOR] '{lt}' poll error (will retry next cycle): {e}")
         if sysmon_enabled:
             try:
                 sysmon_last_record = _poll_sysmon_log(
@@ -544,7 +544,7 @@ def collect_windows_events(log_types=("Security", "System"), poll_seconds=10):
                     debug=(os.environ.get("SIEM_SYSMON_DEBUG") == "1")
                 )
             except Exception as e:
-                print(f"[SYSMON] Poll error (will retry next cycle): {e}")
+                say(f"[SYSMON] Poll error (will retry next cycle): {e}")
         time.sleep(poll_seconds)
 
 
