@@ -12,6 +12,7 @@ import os
 from datetime import datetime, timedelta
 
 import paths
+from query_lang import like_escape
 DB_PATH = paths.data_path("siem.db")
 
 
@@ -814,9 +815,10 @@ def search_alerts(severity=None, status=None, mitre_id=None, search=None,
         params.append(date_to)
     if search:
         conditions.append(
-            "(rule_name LIKE ? OR description LIKE ? OR related_user LIKE ? OR related_ip LIKE ?)"
+            "(rule_name LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' "
+            "OR related_user LIKE ? ESCAPE '\\' OR related_ip LIKE ? ESCAPE '\\')"
         )
-        like = f"%{search}%"
+        like = f"%{like_escape(search)}%"
         params.extend([like, like, like, like])
     if query:
         import query_lang
@@ -830,7 +832,9 @@ def search_alerts(severity=None, status=None, mitre_id=None, search=None,
     total = conn.execute(f"SELECT COUNT(*) c FROM alerts {where_clause}", params).fetchone()["c"]
     rows = conn.execute(
         f"SELECT * FROM alerts {where_clause} ORDER BY id DESC LIMIT ? OFFSET ?",
-        params + [limit, offset]
+        # A negative LIMIT means "no limit" to SQLite, which would let ?limit=-1
+        # past the cap in app.py and load the whole table.
+        params + [max(0, limit), offset]
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows], total
@@ -867,9 +871,10 @@ def search_logs(source=None, event_type=None, search=None,
         params.append(date_to)
     if search:
         conditions.append(
-            "(event_type LIKE ? OR user LIKE ? OR host LIKE ? OR source_ip LIKE ? OR message LIKE ?)"
+            "(event_type LIKE ? ESCAPE '\\' OR user LIKE ? ESCAPE '\\' OR host LIKE ? ESCAPE '\\' "
+            "OR source_ip LIKE ? ESCAPE '\\' OR message LIKE ? ESCAPE '\\')"
         )
-        like = f"%{search}%"
+        like = f"%{like_escape(search)}%"
         params.extend([like, like, like, like, like])
     if query:
         import query_lang
@@ -883,7 +888,9 @@ def search_logs(source=None, event_type=None, search=None,
     total = conn.execute(f"SELECT COUNT(*) c FROM logs {where_clause}", params).fetchone()["c"]
     rows = conn.execute(
         f"SELECT * FROM logs {where_clause} ORDER BY id DESC LIMIT ? OFFSET ?",
-        params + [limit, offset]
+        # A negative LIMIT means "no limit" to SQLite, which would let ?limit=-1
+        # past the cap in app.py and load the whole table.
+        params + [max(0, limit), offset]
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows], total
@@ -1067,10 +1074,10 @@ def search_iocs_in_logs(indicator, limit=200):
     """Threat-hunting helper: find every log where this indicator shows up
     anywhere relevant (source IP, user, or message text)."""
     conn = get_connection()
-    like = f"%{indicator}%"
+    like = f"%{like_escape(indicator)}%"
     rows = conn.execute("""
         SELECT * FROM logs
-        WHERE source_ip = ? OR user = ? OR host = ? OR message LIKE ?
+        WHERE source_ip = ? OR user = ? OR host = ? OR message LIKE ? ESCAPE '\\'
         ORDER BY id DESC LIMIT ?
     """, (indicator, indicator, indicator, like, limit)).fetchall()
     conn.close()
