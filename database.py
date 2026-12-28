@@ -12,11 +12,15 @@ import os
 from datetime import datetime, timedelta
 
 import paths
+from query_lang import like_escape
 DB_PATH = paths.data_path("siem.db")
 
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH)
+    # The web server, the collector and the syslog listener all write to this
+    # file. Python's default is to give up after 5 seconds with "database is
+    # locked", which is an event lost, so wait longer than that.
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row  # lets us access columns by name
     return conn
 
@@ -25,6 +29,10 @@ def init_db():
     """Create tables if they don't already exist. Safe to call every startup."""
     conn = get_connection()
     cur = conn.cursor()
+
+    # Write-ahead logging: a slow search or export no longer blocks the
+    # threads that store events. The setting is kept in the database file.
+    cur.execute("PRAGMA journal_mode=WAL")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS bas_test_runs (
@@ -54,9 +62,12 @@ def init_db():
             user TEXT,
             source_ip TEXT,
             host TEXT,
-            message TEXT
+            message TEXT,
+            sender_ip TEXT               -- address that delivered it, for remote events
         )
     """)
+    if "sender_ip" not in {row["name"] for row in cur.execute("PRAGMA table_info(logs)")}:
+        cur.execute("ALTER TABLE logs ADD COLUMN sender_ip TEXT")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS alerts (
@@ -229,17 +240,30 @@ def init_db():
         )
     """)
 
+    # The detection rules run these lookups for every stored event. Without
+    # an index each one reads the whole table, so a full database (or a flood
+    # of syslog messages) slows detection down until events are dropped.
+    for index in (
+        "logs_timestamp ON logs (timestamp)",
+        "logs_user_event ON logs (user, event_id)",
+        "alerts_user_time ON alerts (related_user, timestamp)",
+        "alerts_ip_time ON alerts (related_ip, timestamp)",
+        "login_attempts_time ON login_attempts (timestamp)",
+    ):
+        cur.execute(f"CREATE INDEX IF NOT EXISTS {index}")
+
     conn.commit()
     conn.close()
 
 
 def insert_log(entry: dict) -> int:
     """Insert one collected log event. Returns the new row's id."""
+    entry = {"sender_ip": None, **entry}
     conn = get_connection()
     cur = conn.cursor()
     cur.execute("""
-        INSERT INTO logs (timestamp, source, event_id, event_type, user, source_ip, host, message)
-        VALUES (:timestamp, :source, :event_id, :event_type, :user, :source_ip, :host, :message)
+        INSERT INTO logs (timestamp, source, event_id, event_type, user, source_ip, host, message, sender_ip)
+        VALUES (:timestamp, :source, :event_id, :event_type, :user, :source_ip, :host, :message, :sender_ip)
     """, entry)
     conn.commit()
     log_id = cur.lastrowid
@@ -795,9 +819,10 @@ def search_alerts(severity=None, status=None, mitre_id=None, search=None,
         params.append(date_to)
     if search:
         conditions.append(
-            "(rule_name LIKE ? OR description LIKE ? OR related_user LIKE ? OR related_ip LIKE ?)"
+            "(rule_name LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' "
+            "OR related_user LIKE ? ESCAPE '\\' OR related_ip LIKE ? ESCAPE '\\')"
         )
-        like = f"%{search}%"
+        like = f"%{like_escape(search)}%"
         params.extend([like, like, like, like])
     if query:
         import query_lang
@@ -811,7 +836,9 @@ def search_alerts(severity=None, status=None, mitre_id=None, search=None,
     total = conn.execute(f"SELECT COUNT(*) c FROM alerts {where_clause}", params).fetchone()["c"]
     rows = conn.execute(
         f"SELECT * FROM alerts {where_clause} ORDER BY id DESC LIMIT ? OFFSET ?",
-        params + [limit, offset]
+        # A negative LIMIT means "no limit" to SQLite, which would let ?limit=-1
+        # past the cap in app.py and load the whole table.
+        params + [max(0, limit), offset]
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows], total
@@ -848,9 +875,10 @@ def search_logs(source=None, event_type=None, search=None,
         params.append(date_to)
     if search:
         conditions.append(
-            "(event_type LIKE ? OR user LIKE ? OR host LIKE ? OR source_ip LIKE ? OR message LIKE ?)"
+            "(event_type LIKE ? ESCAPE '\\' OR user LIKE ? ESCAPE '\\' OR host LIKE ? ESCAPE '\\' "
+            "OR source_ip LIKE ? ESCAPE '\\' OR message LIKE ? ESCAPE '\\')"
         )
-        like = f"%{search}%"
+        like = f"%{like_escape(search)}%"
         params.extend([like, like, like, like, like])
     if query:
         import query_lang
@@ -864,7 +892,9 @@ def search_logs(source=None, event_type=None, search=None,
     total = conn.execute(f"SELECT COUNT(*) c FROM logs {where_clause}", params).fetchone()["c"]
     rows = conn.execute(
         f"SELECT * FROM logs {where_clause} ORDER BY id DESC LIMIT ? OFFSET ?",
-        params + [limit, offset]
+        # A negative LIMIT means "no limit" to SQLite, which would let ?limit=-1
+        # past the cap in app.py and load the whole table.
+        params + [max(0, limit), offset]
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows], total
@@ -873,7 +903,9 @@ def search_logs(source=None, event_type=None, search=None,
 def get_logs_since(minutes: int):
     conn = get_connection()
     since = (datetime.utcnow() - timedelta(minutes=minutes)).isoformat()
-    rows = conn.execute("SELECT * FROM logs WHERE timestamp >= ? ORDER BY id ASC", (since,)).fetchall()
+    # "+id" keeps SQLite on the timestamp index. With a plain "ORDER BY id" it
+    # walks the whole table in id order to save itself the sort.
+    rows = conn.execute("SELECT * FROM logs WHERE timestamp >= ? ORDER BY +id ASC", (since,)).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
@@ -1046,10 +1078,10 @@ def search_iocs_in_logs(indicator, limit=200):
     """Threat-hunting helper: find every log where this indicator shows up
     anywhere relevant (source IP, user, or message text)."""
     conn = get_connection()
-    like = f"%{indicator}%"
+    like = f"%{like_escape(indicator)}%"
     rows = conn.execute("""
         SELECT * FROM logs
-        WHERE source_ip = ? OR user = ? OR host = ? OR message LIKE ?
+        WHERE source_ip = ? OR user = ? OR host = ? OR message LIKE ? ESCAPE '\\'
         ORDER BY id DESC LIMIT ?
     """, (indicator, indicator, indicator, like, limit)).fetchall()
     conn.close()
@@ -1268,7 +1300,9 @@ def create_bas_test_run(technique_id: str, technique_name: str, atomic_test_name
 def end_bas_test_run(run_id: int):
     conn = get_connection()
     conn.execute(
-        "UPDATE bas_test_runs SET ended_at = ?, status = 'Pending' WHERE id = ?",
+        # Only a running test can end. A repeated call would move ended_at and
+        # reopen a finished verdict, so a Missed test could turn into Detected.
+        "UPDATE bas_test_runs SET ended_at = ?, status = 'Pending' WHERE id = ? AND status = 'Running'",
         (datetime.utcnow().isoformat(), run_id)
     )
     conn.commit()

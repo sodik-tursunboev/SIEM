@@ -15,11 +15,14 @@ Both funnel events through the same save_event() function, so the rest
 of the system (database, rules, dashboard) doesn't care where a log came from.
 """
 
+import ipaddress
 import time
 import random
 import re
 import os
 import platform
+import sqlite3
+import sys
 from datetime import datetime
 
 import database as db
@@ -36,10 +39,31 @@ if IS_WINDOWS:
         IS_WINDOWS = False  # pywin32 not installed, fall back to demo mode
 
 
-def save_event(source, event_id, event_type, user, source_ip, host, message, timestamp=None):
+def say(text):
+    """print() for text that contains event data. Whoever caused the event
+    chose part of it, so control characters (terminal escape sequences) are
+    shown escaped, and a character the console can't display is replaced: a
+    plain print() raises on it, which would end the collector."""
+    text = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text)
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(text.encode(encoding, "replace").decode(encoding))
+
+
+def _storable(value):
+    """SQLite refuses half a surrogate pair, and its text functions stop
+    reading at a NUL, which would hide the rest from every search."""
+    if not isinstance(value, str):
+        return value
+    return value.encode("utf-8", "backslashreplace").decode("utf-8").replace("\x00", "\\x00")
+
+
+def save_event(source, event_id, event_type, user, source_ip, host, message, timestamp=None,
+               sender_ip=None):
     """Insert a log, then immediately run detection rules against it.
     timestamp can be overridden (ISO string) to backdate demo events when
-    building a realistic history for the anomaly-detection baseline."""
+    building a realistic history for the anomaly-detection baseline.
+    sender_ip is the address a remote event really came from. Its host field is
+    only what the sender claims, and nothing proves that claim."""
     entry = {
         "timestamp": timestamp or datetime.utcnow().isoformat(),
         "source": source,
@@ -49,10 +73,18 @@ def save_event(source, event_id, event_type, user, source_ip, host, message, tim
         "source_ip": source_ip,
         "host": host,
         "message": message,
+        "sender_ip": sender_ip,
     }
+    entry = {name: _storable(value) for name, value in entry.items()}
     log_id = db.insert_log(entry)
     entry["id"] = log_id
-    triggered_alerts = rules.evaluate(entry)
+    try:
+        triggered_alerts = rules.evaluate(entry)
+    except Exception as e:
+        # The event is stored. Failing here would make the caller drop it or
+        # send it again, and would stop the collector on one odd event.
+        say(f"[DETECTION ERROR] Event {log_id} was stored but not fully checked by the rules: {e!r}")
+        triggered_alerts = []
     return entry, triggered_alerts
 
 
@@ -87,8 +119,7 @@ USER_INSERT_INDEX = {
     5140: 1, 5145: 1,  # SubjectUserName in the documented file-share schemas
     4624: 5,  # TargetUserName - successful logon
     4625: 5,  # TargetUserName - failed logon
-    4720: 4,  # TargetUserName - new account created
-    4732: 0,  # MemberName - account added to a group
+    4720: 0,  # TargetUserName - new account created
     4740: 0,  # TargetUserName - account locked out
     4688: 1,  # SubjectUserName - who launched the new process
     1102: 1,  # SubjectUserName - who cleared the log
@@ -98,6 +129,54 @@ USER_INSERT_INDEX = {
     4768: 0,  # TargetUserName - who requested the TGT
     4769: 0,  # TargetUserName - who requested the TGS
 }
+
+# Position of the client address, for the events that have one. Taking the
+# first value that looks like an address let an attacker choose it: the
+# account and workstation names of a failed logon come from the attacker.
+IP_INSERT_INDEX = {4624: 18, 4625: 19, 4768: 9, 4769: 6, 5140: 5, 5145: 5}
+
+# Values the detection rules search for, put in front of the rendered text.
+# In that text the command line of a 4688 starts after about 600 characters,
+# so the cap below cut it off and no command-line rule could match.
+KEPT_INSERTS = {
+    5140: [("ShareName", 7)], 5145: [("ShareName", 7)],
+    4688: [("NewProcessName", 5), ("ParentProcessName", 13), ("CommandLine", 8)],
+    4768: [("TicketEncryptionType", 7)],
+    4769: [("TicketEncryptionType", 5), ("ServiceName", 2)],
+    7045: [("ServiceName", 0), ("ImagePath", 1)],
+}
+
+MAX_MESSAGE = 500        # rendered text, mostly the same Windows sentences
+MAX_KEPT_MESSAGE = 8192  # the values above. cmd.exe takes 8191 characters, and
+                         # padding a command must not push it out of the log.
+
+USERS_SID = "S-1-5-32-545"
+_created_accounts = {}   # SID -> name, from the 4720 events seen so far
+
+
+def _group_member(name, sid, group_sid):
+    """Who was added to the group in a 4732 event. Windows writes "-" as the
+    name of a member of a local group and gives only the SID, so the name comes
+    from the event that created the account. Not for the Users group: Windows
+    adds every new account to it, and the rule reads "created, then added" as
+    an attacker making an admin."""
+    if name.upper().startswith("CN="):  # "CN=John Doe,CN=Users,DC=corp"
+        return name.split(",")[0][3:]
+    if name and name != "-":
+        return name
+    return sid if group_sid == USERS_SID else _created_accounts.get(sid, sid)
+
+
+def _clean_ip(value):
+    """A plain address, or "" for anything else. Kerberos events write IPv4 as
+    ::ffff:192.0.2.1, which would not match the same address elsewhere."""
+    value = value.strip()
+    if value.lower().startswith("::ffff:"):
+        value = value[7:]
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return ""
 
 
 # -------------------------------------------------------------------
@@ -121,6 +200,12 @@ USER_INSERT_INDEX = {
 
 SYSMON_LOG_CHANNEL = "Microsoft-Windows-Sysmon/Operational"
 
+# OpenEventLog() does not fail on a log it doesn't know: Windows documents that
+# it opens the Application log instead. Any user may write to that log, and an
+# event there with ID 8 would be reported as process injection, so the source
+# of each record is checked too.
+SYSMON_PROVIDER = "Microsoft-Windows-Sysmon"
+
 SYSMON_PROCESS_CREATE = 1
 SYSMON_NETWORK_CONNECT = 3
 SYSMON_CREATE_REMOTE_THREAD = 8   # process injection
@@ -143,7 +228,9 @@ def _extract_sysmon_field(rendered_message: str, field_name: str) -> str:
     structured XML EventData rather than the classic positional insert
     array Security/System events use, so a hardcoded index would be
     fragile in a way a labeled-text match isn't."""
-    match = re.search(rf"{re.escape(field_name)}:\s*(.+)", rendered_message)
+    # Only at the start of a line: a program can carry "CommandLine: notepad" in
+    # its description, which Sysmon prints before the real one.
+    match = re.search(rf"^[ \t]*{re.escape(field_name)}:[ \t]*(.+)", rendered_message, re.MULTILINE)
     return match.group(1).strip() if match else ""
 
 
@@ -175,10 +262,12 @@ def _parse_sysmon_event(event, debug=False):
     if event_id == SYSMON_PROCESS_CREATE:
         command_line = _extract_sysmon_field(message, "CommandLine")
         image = _extract_sysmon_field(message, "Image")
+        parent = _extract_sysmon_field(message, "ParentImage")
         # Reconstruct a message that puts the command line front and
         # center, since that's the text our detection rules pattern-match
-        # against (mimikatz, -enc, DownloadString, etc.).
-        readable = f"Sysmon ProcessCreate: {image} | CommandLine: {command_line}"
+        # against (mimikatz, -enc, DownloadString, etc.). The parent goes
+        # before it, where a long command line can't push it out.
+        readable = f"Sysmon ProcessCreate: {image} | ParentImage: {parent} | CommandLine: {command_line}"
         return {
             "source": "Sysmon",
             "event_id": rules.EVENT_PROCESS_CREATED,   # 4688 - matches existing rules
@@ -186,7 +275,7 @@ def _parse_sysmon_event(event, debug=False):
             "user": user,
             "source_ip": "",
             "host": platform.node(),
-            "message": readable[:500],
+            "message": readable[:MAX_KEPT_MESSAGE],
         }
 
     if event_id == SYSMON_PROCESS_ACCESS:
@@ -242,18 +331,16 @@ def _parse_event(event, log_type):
     event_id = event.EventID & 0xFFFF  # low 16 bits = the actual event id
     inserts = event.StringInserts or []
 
-    idx = USER_INSERT_INDEX.get(event_id)
-    user = inserts[idx] if idx is not None and idx < len(inserts) else "UNKNOWN"
-    # 4732's MemberName sometimes comes back as "CN=John Doe,CN=Users,DC=corp"
-    # instead of a plain username - trim it down to just the name.
-    if event_id == 4732 and user.upper().startswith("CN="):
-        user = user.split(",")[0][3:]
+    def insert(index):
+        return inserts[index] if index is not None and index < len(inserts) else ""
 
-    def _looks_like_ip(s):
-        parts = s.split(".")
-        return len(parts) == 4 and all(p.isdigit() for p in parts)
+    user = insert(USER_INSERT_INDEX.get(event_id)) or "UNKNOWN"
+    if event_id == 4720:
+        _created_accounts[insert(2).strip("%{}")] = user
+    elif event_id == 4732:
+        user = _group_member(insert(0), insert(1).strip("%{}"), insert(4).strip("%{}")) or "UNKNOWN"
 
-    source_ip = next((i for i in inserts if _looks_like_ip(i)), "")
+    source_ip = _clean_ip(insert(IP_INSERT_INDEX.get(event_id)))
 
     # Use Windows' own message formatter for the human-readable text -
     # this is far more reliable than guessing which insert holds what,
@@ -263,10 +350,12 @@ def _parse_event(event, log_type):
     except Exception:
         message = " | ".join(inserts) if inserts else ""
 
-    # ShareName is insertion 8 in both Microsoft's 5140 and 5145 schemas.
-    # Preserve it before formatted (and possibly localized) text is capped.
-    if event_id in (5140, 5145) and len(inserts) > 7:
-        message = f"ShareName={inserts[7]} | {message or ''}"
+    # Positions from Microsoft's schemas. Preserve these values before the
+    # formatted (and possibly localized) text is capped.
+    kept = " | ".join(f"{name}={insert(i)}" for name, i in KEPT_INSERTS.get(event_id, ()) if insert(i))
+    kept = kept[:MAX_KEPT_MESSAGE]
+    if kept:
+        message = f"{kept} | {message or ''}"
 
     return {
         "source": log_type,
@@ -275,8 +364,28 @@ def _parse_event(event, log_type):
         "user": user,
         "source_ip": source_ip,
         "host": platform.node(),
-        "message": (message or "")[:500],
+        "message": (message or "")[:max(MAX_MESSAGE, len(kept))],
     }
+
+
+def _store_record(event, parse, label):
+    """Parses and saves one raw record. A record that can't be read is reported
+    and skipped, so it can't hold up everything after it. A database error is
+    passed on instead: the caller stops there and reads the record again on
+    the next poll."""
+    try:
+        parsed = parse(event)
+        if parsed is None:
+            return
+        entry, alerts = save_event(**parsed)
+    except sqlite3.OperationalError:
+        raise
+    except Exception as e:
+        say(f"[COLLECTOR] Skipped {label} record {event.RecordNumber}, could not read it: {e!r}")
+        return
+    say(f"[LOG:{label}] {entry['event_type']} user={entry['user']}")
+    for a in alerts:
+        say(f"   -> ALERT [{a['severity']}] {a['rule_name']}: {a['description']}")
 
 
 def _init_log_state(server, log_type):
@@ -321,16 +430,11 @@ def _poll_log(server, log_type, last_record, flags):
             for event in events:
                 if event.RecordNumber <= last_record:
                     continue
+                if event.EventID & 0xFFFF in EVENT_TYPE_MAP:  # skip noise we don't have rules for
+                    _store_record(event, lambda e: _parse_event(e, log_type), log_type)
                 newest_seen = max(newest_seen, event.RecordNumber)
-
-                parsed = _parse_event(event, log_type)
-                if parsed["event_id"] not in EVENT_TYPE_MAP:
-                    continue  # skip noise we don't have rules for
-
-                entry, alerts = save_event(**parsed)
-                print(f"[LOG:{log_type}] {entry['event_type']} user={entry['user']}")
-                for a in alerts:
-                    print(f"   -> ALERT [{a['severity']}] {a['rule_name']}: {a['description']}")
+    except sqlite3.OperationalError as e:
+        say(f"[COLLECTOR] Could not store a '{log_type}' event, will retry: {e}")
     finally:
         win32evtlog.CloseEventLog(handle)
 
@@ -366,20 +470,11 @@ def _poll_sysmon_log(server, last_record, flags, debug=False):
             for event in events:
                 if event.RecordNumber <= last_record:
                     continue
+                if event.EventID & 0xFFFF in SYSMON_EVENT_IDS and event.SourceName == SYSMON_PROVIDER:
+                    _store_record(event, lambda e: _parse_sysmon_event(e, debug=debug), "Sysmon")
                 newest_seen = max(newest_seen, event.RecordNumber)
-
-                event_id = event.EventID & 0xFFFF
-                if event_id not in SYSMON_EVENT_IDS:
-                    continue
-
-                parsed = _parse_sysmon_event(event, debug=debug)
-                if parsed is None:
-                    continue
-
-                entry, alerts = save_event(**parsed)
-                print(f"[SYSMON] {entry['event_type']} user={entry['user']}")
-                for a in alerts:
-                    print(f"   -> ALERT [{a['severity']}] {a['rule_name']}: {a['description']}")
+    except sqlite3.OperationalError as e:
+        say(f"[COLLECTOR] Could not store a Sysmon event, will retry: {e}")
     finally:
         win32evtlog.CloseEventLog(handle)
 
@@ -414,7 +509,13 @@ def collect_windows_events(log_types=("Security", "System"), poll_seconds=10):
     # instead of forward toward new events - that was a bug, fixed since.)
     flags = win32evtlog.EVENTLOG_FORWARDS_READ | win32evtlog.EVENTLOG_SEQUENTIAL_READ
 
-    last_record = {lt: _init_log_state(server, lt) for lt in log_types}
+    last_record = {}
+    for lt in log_types:
+        try:
+            last_record[lt] = _init_log_state(server, lt)
+        except Exception as e:
+            say(f"[COLLECTOR] NOT collecting the '{lt}' log, it can't be opened: {e}")
+            print("[COLLECTOR] Reading the Security log needs Administrator: right-click, Run as administrator.")
 
     # Sysmon is optional - not every machine has it installed. Try to open
     # its channel once up front; if that fails, log it clearly and just
@@ -427,12 +528,15 @@ def collect_windows_events(log_types=("Security", "System"), poll_seconds=10):
         sysmon_enabled = True
         print(f"Sysmon detected - also collecting from '{SYSMON_LOG_CHANNEL}'.")
     except Exception as e:
-        print(f"Sysmon channel not found or inaccessible ({e}) - skipping Sysmon collection. "
+        say(f"Sysmon channel not found or inaccessible ({e}) - skipping Sysmon collection. "
               f"Native Windows auditing only will be used.")
 
     while True:
-        for lt in log_types:
-            last_record[lt] = _poll_log(server, lt, last_record[lt], flags)
+        for lt in last_record:
+            try:
+                last_record[lt] = _poll_log(server, lt, last_record[lt], flags)
+            except Exception as e:
+                say(f"[COLLECTOR] '{lt}' poll error (will retry next cycle): {e}")
         if sysmon_enabled:
             try:
                 sysmon_last_record = _poll_sysmon_log(
@@ -440,7 +544,7 @@ def collect_windows_events(log_types=("Security", "System"), poll_seconds=10):
                     debug=(os.environ.get("SIEM_SYSMON_DEBUG") == "1")
                 )
             except Exception as e:
-                print(f"[SYSMON] Poll error (will retry next cycle): {e}")
+                say(f"[SYSMON] Poll error (will retry next cycle): {e}")
         time.sleep(poll_seconds)
 
 

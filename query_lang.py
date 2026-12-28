@@ -38,6 +38,7 @@ LOG_FIELDS = {
     "source": "source",
     "eventtype": "event_type", "event_type": "event_type",
     "message": "message",
+    "sender": "sender_ip",
 }
 
 ALERT_FIELDS = {
@@ -51,6 +52,10 @@ ALERT_FIELDS = {
 
 NUMERIC_FIELDS = {"event_id"}
 
+# Every condition reads the whole table, and SQLite refuses an expression more
+# than 1000 deep. No hunt needs anywhere near this many.
+MAX_CONDITIONS = 50
+
 _TOKEN_RE = re.compile(r'\S+:"[^"]*"|"[^"]*"|\S+')
 
 
@@ -61,6 +66,12 @@ class QueryError(ValueError):
     pass
 
 
+def like_escape(text: str) -> str:
+    """Makes % and _ mean themselves inside LIKE ... ESCAPE '\\'. Unescaped,
+    a hunt for svc_* also matches svcadmin."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def parse_query(query_string: str, field_map: dict):
     """Returns (sql_where_fragment, params_list). Raises QueryError on
     anything malformed, with a message specific enough to actually help
@@ -68,6 +79,8 @@ def parse_query(query_string: str, field_map: dict):
     tokens = _TOKEN_RE.findall(query_string.strip())
     if not tokens:
         raise QueryError("Empty query.")
+    if len(tokens) > MAX_CONDITIONS * 2:
+        raise QueryError(f"Too many conditions - the limit is {MAX_CONDITIONS}.")
 
     sql_parts = []
     params = []
@@ -78,13 +91,16 @@ def parse_query(query_string: str, field_map: dict):
             field_col, value = _parse_condition(tok, field_map)
             if field_col in NUMERIC_FIELDS:
                 try:
-                    params.append(int(value))
+                    number = int(value)
+                    if abs(number) >= 2 ** 63:  # SQLite's largest integer
+                        raise ValueError
+                    params.append(number)
                 except ValueError:
                     raise QueryError(f"'{value}' isn't a valid number for field '{tok.split(':')[0]}'.")
                 sql_parts.append(f"{field_col} = ?")
             elif "*" in value:
-                params.append(value.replace("*", "%"))
-                sql_parts.append(f"LOWER({field_col}) LIKE LOWER(?)")
+                params.append(like_escape(value).replace("*", "%"))
+                sql_parts.append(f"LOWER({field_col}) LIKE LOWER(?) ESCAPE '\\'")
             else:
                 params.append(value)
                 sql_parts.append(f"LOWER({field_col}) = LOWER(?)")
