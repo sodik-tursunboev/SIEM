@@ -15,6 +15,7 @@ Both funnel events through the same save_event() function, so the rest
 of the system (database, rules, dashboard) doesn't care where a log came from.
 """
 
+import ipaddress
 import time
 import random
 import re
@@ -114,8 +115,7 @@ USER_INSERT_INDEX = {
     5140: 1, 5145: 1,  # SubjectUserName in the documented file-share schemas
     4624: 5,  # TargetUserName - successful logon
     4625: 5,  # TargetUserName - failed logon
-    4720: 4,  # TargetUserName - new account created
-    4732: 0,  # MemberName - account added to a group
+    4720: 0,  # TargetUserName - new account created
     4740: 0,  # TargetUserName - account locked out
     4688: 1,  # SubjectUserName - who launched the new process
     1102: 1,  # SubjectUserName - who cleared the log
@@ -125,6 +125,56 @@ USER_INSERT_INDEX = {
     4768: 0,  # TargetUserName - who requested the TGT
     4769: 0,  # TargetUserName - who requested the TGS
 }
+
+# Position of the client address, for the events that have one. Taking the
+# first value that looks like an address let an attacker choose it: the
+# account and workstation names of a failed logon come from the attacker.
+IP_INSERT_INDEX = {4624: 18, 4625: 19, 4768: 9, 4769: 6, 5140: 5, 5145: 5}
+
+# Values the detection rules search for, put in front of the rendered text.
+# In that text the command line of a 4688 starts after about 600 characters,
+# so the cap below cut it off and no command-line rule could match.
+KEPT_INSERTS = {
+    5140: [("ShareName", 7)], 5145: [("ShareName", 7)],
+    4688: [("NewProcessName", 5), ("CommandLine", 8)],
+    4768: [("TicketEncryptionType", 7)],
+    4769: [("TicketEncryptionType", 5), ("ServiceName", 2)],
+    7045: [("ServiceName", 0), ("ImagePath", 1)],
+}
+
+MAX_MESSAGE = 500        # rendered text, mostly the same Windows sentences
+MAX_KEPT_MESSAGE = 8192  # the values above. cmd.exe takes 8191 characters, and
+                         # padding a command must not push it out of the log.
+
+ADMINISTRATORS_SID = "S-1-5-32-544"
+_created_accounts = {}   # SID -> name, from the 4720 events seen so far
+
+
+def _group_member(name, sid, group_sid):
+    """Who was added to the group in a 4732 event. Windows writes "-" as the
+    name of a member of a local group and gives only the SID, so the name comes
+    from the event that created the account. Only for Administrators: Windows
+    also adds every new account to Users, and the rule reads "created, then
+    added" as an attacker making an admin."""
+    if name.upper().startswith("CN="):  # "CN=John Doe,CN=Users,DC=corp"
+        return name.split(",")[0][3:]
+    if name and name != "-":
+        return name
+    if group_sid == ADMINISTRATORS_SID:
+        return _created_accounts.get(sid, sid)
+    return sid
+
+
+def _clean_ip(value):
+    """A plain address, or "" for anything else. Kerberos events write IPv4 as
+    ::ffff:192.0.2.1, which would not match the same address elsewhere."""
+    value = value.strip()
+    if value.lower().startswith("::ffff:"):
+        value = value[7:]
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return ""
 
 
 # -------------------------------------------------------------------
@@ -275,18 +325,16 @@ def _parse_event(event, log_type):
     event_id = event.EventID & 0xFFFF  # low 16 bits = the actual event id
     inserts = event.StringInserts or []
 
-    idx = USER_INSERT_INDEX.get(event_id)
-    user = inserts[idx] if idx is not None and idx < len(inserts) else "UNKNOWN"
-    # 4732's MemberName sometimes comes back as "CN=John Doe,CN=Users,DC=corp"
-    # instead of a plain username - trim it down to just the name.
-    if event_id == 4732 and user.upper().startswith("CN="):
-        user = user.split(",")[0][3:]
+    def insert(index):
+        return inserts[index] if index is not None and index < len(inserts) else ""
 
-    def _looks_like_ip(s):
-        parts = s.split(".")
-        return len(parts) == 4 and all(p.isdigit() for p in parts)
+    user = insert(USER_INSERT_INDEX.get(event_id)) or "UNKNOWN"
+    if event_id == 4720:
+        _created_accounts[insert(2).strip("%{}")] = user
+    elif event_id == 4732:
+        user = _group_member(insert(0), insert(1).strip("%{}"), insert(4).strip("%{}")) or "UNKNOWN"
 
-    source_ip = next((i for i in inserts if _looks_like_ip(i)), "")
+    source_ip = _clean_ip(insert(IP_INSERT_INDEX.get(event_id)))
 
     # Use Windows' own message formatter for the human-readable text -
     # this is far more reliable than guessing which insert holds what,
@@ -296,10 +344,12 @@ def _parse_event(event, log_type):
     except Exception:
         message = " | ".join(inserts) if inserts else ""
 
-    # ShareName is insertion 8 in both Microsoft's 5140 and 5145 schemas.
-    # Preserve it before formatted (and possibly localized) text is capped.
-    if event_id in (5140, 5145) and len(inserts) > 7:
-        message = f"ShareName={inserts[7]} | {message or ''}"
+    # Positions from Microsoft's schemas. Preserve these values before the
+    # formatted (and possibly localized) text is capped.
+    kept = " | ".join(f"{name}={insert(i)}" for name, i in KEPT_INSERTS.get(event_id, ()) if insert(i))
+    kept = kept[:MAX_KEPT_MESSAGE]
+    if kept:
+        message = f"{kept} | {message or ''}"
 
     return {
         "source": log_type,
@@ -308,7 +358,7 @@ def _parse_event(event, log_type):
         "user": user,
         "source_ip": source_ip,
         "host": platform.node(),
-        "message": (message or "")[:500],
+        "message": (message or "")[:max(MAX_MESSAGE, len(kept))],
     }
 
 

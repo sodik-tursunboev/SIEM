@@ -159,6 +159,70 @@ class PollingTests(CollectorCase):
         self.assertEqual(self.stored("event_type"), ["Sysmon_CreateRemoteThread"])
 
 
+def inserts(length, **values):
+    out = ["-"] * length
+    for position, value in values.items():
+        out[int(position[1:])] = value
+    return out
+
+
+NEW_SID, ADMINS, USERS = "S-1-5-21-1-2-3-1013", "S-1-5-32-544", "S-1-5-32-545"
+
+
+class FieldTests(CollectorCase):
+    """Field positions are from Microsoft's published event schemas."""
+
+    def parse(self, event_id, values):
+        return collector._parse_event(record(1, event_id, values), "Security")
+
+    def evaluate(self, event_id, values):
+        entry, alerts = collector.save_event(**self.parse(event_id, values))
+        return entry, {a["rule_name"]: a for a in alerts}
+
+    def test_the_client_cannot_choose_the_source_address(self):
+        event = self.parse(4625, failed_logon("198.51.100.1", "203.0.113.9", workstation="198.51.100.2"))
+        self.assertEqual((event["user"], event["source_ip"]), ("198.51.100.1", "203.0.113.9"))
+        self.assertEqual(self.parse(4625, failed_logon("bob", "-", workstation="198.51.100.2"))["source_ip"], "")
+
+    def test_mapped_and_ipv6_addresses(self):
+        self.assertEqual(self.parse(4769, inserts(10, _6="::ffff:203.0.113.9"))["source_ip"], "203.0.113.9")
+        self.assertEqual(self.parse(4624, inserts(21, _18="2001:db8::5"))["source_ip"], "2001:db8::5")
+
+    def test_the_command_line_is_visible_to_the_rules(self):
+        self.message = "A new process has been created. " + "x" * 600  # what precedes it in the rendered text
+        for padding in (0, 600, 7000):
+            command = "cmd.exe /c rem " + "a" * padding + " & vssadmin delete shadows /all"
+            event, alerts = self.evaluate(4688, inserts(15, _1="bob", _5=r"C:\Windows\System32\cmd.exe", _8=command))
+            self.assertIn("Shadow Copy / Backup Deletion", alerts, padding)
+            self.assertEqual(event["user"], "bob")
+        self.assertLess(len(self.parse(4688, inserts(15, _8="a" * 40000))["message"]), 9000)
+
+    def test_weak_kerberos_encryption_survives_the_cap(self):
+        self.message = "x" * 600
+        for _ in range(3):
+            _, alerts = self.evaluate(4769, inserts(10, _0="bob@LAB", _2="svc", _5="0x17"))
+        self.assertIn("Kerberoasting", alerts)
+
+    def test_a_new_local_admin_is_critical(self):
+        for prefix, suffix in (("", ""), ("%{", "}")):
+            self.evaluate(4720, inserts(10, _0="eve", _2=prefix + NEW_SID + suffix, _4="helpdesk"))
+            entry, alerts = self.evaluate(4732, inserts(10, _1=prefix + NEW_SID + suffix, _2="Administrators",
+                                                        _4=prefix + ADMINS + suffix, _6="helpdesk"))
+            self.assertEqual(entry["user"], "eve")
+            self.assertEqual(alerts["Privilege Escalation - Admin Group Change"]["severity"], "Critical")
+
+    def test_an_ordinary_new_account_is_not_critical(self):
+        # Windows adds every new local account to Users.
+        self.evaluate(4720, inserts(10, _0="eve", _2=NEW_SID, _4="helpdesk"))
+        entry, alerts = self.evaluate(4732, inserts(10, _1=NEW_SID, _2="Users", _4=USERS, _6="helpdesk"))
+        self.assertEqual(entry["user"], NEW_SID)
+        self.assertNotIn("Critical", [a["severity"] for a in alerts.values()])
+
+    def test_domain_member_name(self):
+        event = self.parse(4732, inserts(10, _0="CN=Ann Lee,CN=Users,DC=lab", _1=NEW_SID, _4=ADMINS))
+        self.assertEqual(event["user"], "Ann Lee")
+
+
 class ConsoleTests(unittest.TestCase):
     def test_event_text_cannot_drive_the_terminal_or_break_a_narrow_console(self):
         raw = io.BytesIO()
