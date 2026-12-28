@@ -434,33 +434,55 @@ def api_stats():
     return jsonify(db.get_stats())
 
 
-def _filters_from_request():
-    """Shared query-param parsing for both /api/logs and /api/alerts."""
+def _int_arg(name, default, low, high):
+    """A number from the query string, kept within its limits. Both ends
+    matter: SQLite reads a negative LIMIT as "no limit"."""
+    try:
+        value = int(request.args.get(name, default))
+    except ValueError:
+        abort(make_response(jsonify({"error": f"{name} must be a whole number"}), 400))
+    return max(low, min(value, high))
+
+
+def _find_logs(limit, offset):
+    """The filters shared by /api/logs and its export."""
     args = request.args
-    return {
-        "search": args.get("search") or None,
-        "date_from": args.get("date_from") or None,
-        "date_to": args.get("date_to") or None,
-        "limit": min(int(args.get("limit", 25)), 500),   # cap so a bad request can't pull the whole DB
-        "offset": int(args.get("offset", 0)),
-    }
+    return db.search_logs(
+        source=args.get("source") or None,
+        event_type=args.get("event_type") or None,
+        host=args.get("host") or None,
+        user=args.get("user") or None,
+        source_ip=args.get("source_ip") or None,
+        search=args.get("search") or None,
+        date_from=args.get("date_from") or None,
+        date_to=args.get("date_to") or None,
+        query=args.get("q") or None,
+        limit=limit, offset=offset,
+    )
+
+
+def _find_alerts(limit, offset):
+    """The filters shared by /api/alerts and its export."""
+    args = request.args
+    return db.search_alerts(
+        severity=args.get("severity") or None,
+        status=args.get("status") or None,
+        mitre_id=args.get("mitre_id") or None,
+        related_user=args.get("related_user") or None,
+        related_ip=args.get("related_ip") or None,
+        search=args.get("search") or None,
+        date_from=args.get("date_from") or None,
+        date_to=args.get("date_to") or None,
+        query=args.get("q") or None,
+        limit=limit, offset=offset,
+    )
 
 
 @app.route("/api/logs")
 @auth.login_required
 def api_logs():
-    f = _filters_from_request()
     try:
-        rows, total = db.search_logs(
-            source=request.args.get("source") or None,
-            event_type=request.args.get("event_type") or None,
-            host=request.args.get("host") or None,
-            user=request.args.get("user") or None,
-            source_ip=request.args.get("source_ip") or None,
-            search=f["search"], date_from=f["date_from"], date_to=f["date_to"],
-            query=request.args.get("q") or None,
-            limit=f["limit"], offset=f["offset"],
-        )
+        rows, total = _find_logs(_int_arg("limit", 25, 0, 500), _int_arg("offset", 0, 0, 10 ** 9))
     except query_lang.QueryError as e:
         return jsonify({"error": str(e)}), 400
     return jsonify({"logs": rows, "total": total})
@@ -469,18 +491,8 @@ def api_logs():
 @app.route("/api/alerts")
 @auth.login_required
 def api_alerts():
-    f = _filters_from_request()
     try:
-        rows, total = db.search_alerts(
-            severity=request.args.get("severity") or None,
-            status=request.args.get("status") or None,
-            mitre_id=request.args.get("mitre_id") or None,
-            related_user=request.args.get("related_user") or None,
-            related_ip=request.args.get("related_ip") or None,
-            search=f["search"], date_from=f["date_from"], date_to=f["date_to"],
-            query=request.args.get("q") or None,
-            limit=f["limit"], offset=f["offset"],
-        )
+        rows, total = _find_alerts(_int_arg("limit", 25, 0, 500), _int_arg("offset", 0, 0, 10 ** 9))
     except query_lang.QueryError as e:
         return jsonify({"error": str(e)}), 400
     return jsonify({"alerts": rows, "total": total})
@@ -498,61 +510,58 @@ def api_update_alert_status(alert_id):
     return jsonify({"ok": True, "id": alert_id, "status": status})
 
 
+# An export leaves the app, so it is not paged - but it is not endless
+# either. When it was cut, the file name says so.
+EXPORT_LIMIT = 10000
+
+# Excel runs a cell that starts with one of these as a formula, and most
+# cells hold text an attacker can write into a log. After a ";" too: that is
+# the column separator in half of Europe.
+_FORMULA_START = re.compile(r"(^|;)(?=[=+@\t\r]|-.)")
+
+
+def _csv_download(name, columns, rows, total):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(columns)
+    for row in rows:
+        writer.writerow([_FORMULA_START.sub(r"\1'", v) if isinstance(v, str) else v
+                         for v in (row[c] for c in columns)])
+    if total > len(rows):
+        name += f"_newest_{len(rows)}_of_{total}"
+    return Response(
+        buf.getvalue(), mimetype="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={name}.csv"},
+    )
+
+
 @app.route("/api/alerts/export.csv")
 @auth.login_required
 def api_export_alerts_csv():
     """Exports alerts matching the current filters as a CSV download -
-    same filter params as /api/alerts, but returns everything that
-    matches (no pagination) since it's meant to leave the app."""
-    rows, _ = db.search_alerts(
-        severity=request.args.get("severity") or None,
-        status=request.args.get("status") or None,
-        mitre_id=request.args.get("mitre_id") or None,
-        related_user=request.args.get("related_user") or None,
-        related_ip=request.args.get("related_ip") or None,
-        search=request.args.get("search") or None,
-        date_from=request.args.get("date_from") or None,
-        date_to=request.args.get("date_to") or None,
-        limit=10000, offset=0,
-    )
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(["timestamp", "severity", "status", "rule_name", "description",
-                      "related_user", "related_ip", "mitre_id", "mitre_technique"])
-    for a in rows:
-        writer.writerow([a["timestamp"], a["severity"], a["status"], a["rule_name"],
-                          a["description"], a["related_user"], a["related_ip"],
-                          a["mitre_id"], a["mitre_technique"]])
-    return Response(
-        buf.getvalue(), mimetype="text/csv",
-        headers={"Content-Disposition": "attachment; filename=alerts_export.csv"},
-    )
+    same filter params as /api/alerts, but without the pages."""
+    try:
+        rows, total = _find_alerts(EXPORT_LIMIT, 0)
+    except query_lang.QueryError as e:
+        return jsonify({"error": str(e)}), 400
+    return _csv_download("alerts_export", [
+        "timestamp", "severity", "status", "rule_name", "description",
+        "related_user", "related_ip", "mitre_id", "mitre_technique"], rows, total)
 
 
 @app.route("/api/logs/export.csv")
 @auth.login_required
 def api_export_logs_csv():
-    rows, _ = db.search_logs(
-        source=request.args.get("source") or None,
-        event_type=request.args.get("event_type") or None,
-        host=request.args.get("host") or None,
-        user=request.args.get("user") or None,
-        source_ip=request.args.get("source_ip") or None,
-        search=request.args.get("search") or None,
-        date_from=request.args.get("date_from") or None,
-        date_to=request.args.get("date_to") or None,
-        limit=10000, offset=0,
-    )
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(["timestamp", "source", "event_id", "event_type", "user", "source_ip", "host", "message"])
-    for l in rows:
-        writer.writerow([l["timestamp"], l["source"], l["event_id"], l["event_type"],
-                          l["user"], l["source_ip"], l["host"], l["message"]])
-    return Response(
-        buf.getvalue(), mimetype="text/csv",
-        headers={"Content-Disposition": "attachment; filename=logs_export.csv"},
-    )
+    try:
+        rows, total = _find_logs(EXPORT_LIMIT, 0)
+    except query_lang.QueryError as e:
+        return jsonify({"error": str(e)}), 400
+    return _csv_download("logs_export", [
+        "timestamp", "source", "event_id", "event_type", "user", "source_ip", "host", "message"], rows, total)
+
+
+# Building one reads every alert of the period into memory.
+_report_lock = threading.Lock()
 
 
 @app.route("/api/report/<period>")
@@ -562,23 +571,16 @@ def api_report(period):
     /api/report/daily or /api/report/weekly"""
     if period not in ("daily", "weekly"):
         abort(404)
-    filepath = report.build_report(period)
-    return send_file(filepath, as_attachment=True, download_name=os.path.basename(filepath))
-
-
-@app.route("/api/ai-summary")
-@auth.role_required("Analyst")
-def api_ai_summary():
-    """On-demand AI incident summary over a time window (default: last 24h).
-    Gated at Analyst role or above since each call costs real API usage -
-    Viewers can see summaries already generated but not spend the quota
-    generating new ones. Requires ANTHROPIC_API_KEY to be set - see
-    ai_summary.py for setup."""
-    hours = int(request.args.get("hours", 24))
-    since = (datetime.utcnow() - timedelta(hours=hours)).isoformat()
-    alerts, _ = db.search_alerts(date_from=since, limit=200)
-    result = ai_summary.summarize(alerts)
-    return jsonify(result)
+    if not _report_lock.acquire(blocking=False):
+        return jsonify({"error": "A report is being built already. Try again in a moment."}), 429
+    try:
+        filepath = report.build_report(period)
+        with open(filepath, "rb") as f:   # before the next build of this minute replaces it
+            pdf = io.BytesIO(f.read())
+    finally:
+        _report_lock.release()
+    return send_file(pdf, mimetype="application/pdf", as_attachment=True,
+                     download_name=os.path.basename(filepath))
 
 
 # ---------------------------------------------------------------------
@@ -650,7 +652,7 @@ def api_update_asset(hostname):
 @app.route("/api/risk")
 @auth.login_required
 def api_risk():
-    days = int(request.args.get("days", 7))
+    days = _int_arg("days", 7, 1, 3650)
     return jsonify(db.get_risk_scores(days=days))
 
 
@@ -705,14 +707,16 @@ def start_report_scheduler():
             today = now.date()
             if now.hour == 0 and now.minute == 5 and last_daily_date != today:
                 try:
-                    path = report.build_report("daily")
+                    with _report_lock:
+                        path = report.build_report("daily")
                     print(f"[SCHEDULER] Auto-generated daily report: {path}")
                 except Exception as e:
                     print(f"[SCHEDULER] Daily report failed: {e}")
                 last_daily_date = today
             if now.weekday() == 0 and now.hour == 0 and now.minute == 10 and last_weekly_date != today:
                 try:
-                    path = report.build_report("weekly")
+                    with _report_lock:
+                        path = report.build_report("weekly")
                     print(f"[SCHEDULER] Auto-generated weekly report: {path}")
                 except Exception as e:
                     print(f"[SCHEDULER] Weekly report failed: {e}")
