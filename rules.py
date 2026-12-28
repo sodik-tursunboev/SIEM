@@ -991,6 +991,14 @@ def rule_dns_tunneling(new_log: dict):
     return None
 
 
+def _mentions(text: str, indicator: str) -> bool:
+    """Substring search, except that an IPv4 indicator must be the whole
+    address: 198.51.100.7 is not in "198.51.100.70"."""
+    if not re.fullmatch(r"[\d.]+", indicator):
+        return indicator in text
+    return re.search(rf"(?<![\d.]){re.escape(indicator)}(?!\d|\.\d)", text) is not None
+
+
 def rule_ioc_match(new_log: dict):
     """Checks this event's IP, user, and message against the analyst-
     maintained IOC watchlist (Threat Hunting > IOC Watchlist page). This is
@@ -1001,16 +1009,17 @@ def rule_ioc_match(new_log: dict):
     if not iocs:
         return None
 
-    message = (new_log.get("message") or "")
+    # Domains, hashes and Windows names have no case, so neither has a match.
+    message = (new_log.get("message") or "").casefold()
+    source_ip, user = _ip_key(new_log.get("source_ip")), str(new_log.get("user") or "").casefold()
     matched_indicator = None
     matched_type = None
 
     for indicator, ioc in iocs.items():
         if not indicator:
             continue
-        if (new_log.get("source_ip") and indicator == new_log["source_ip"]) or \
-           (new_log.get("user") and indicator == new_log["user"]) or \
-           (indicator in message):
+        wanted = indicator.casefold()
+        if wanted in (source_ip, user) or _mentions(message, wanted):
             matched_indicator = indicator
             matched_type = ioc["ioc_type"]
             break
@@ -1127,21 +1136,34 @@ def evaluate(new_log: dict):
     Rules disabled in the Rule Management registry are skipped entirely -
     not run, not counted - matching how enterprise SIEMs treat a disabled
     detection."""
+    # Rules work on text; a forwarded event may carry a number or null.
+    new_log = {**new_log, **{k: str(new_log.get(k) or "") for k in ("message", "user", "source_ip")}}
     triggered = []
     for rule in RULES:
         rule_key = rule.__name__
-        if rule_key in RULE_CATALOG and not db.is_rule_enabled(rule_key):
+        # One rule failing on an odd event must not switch off all the rules
+        # listed after it - that would be a way to hide from them.
+        try:
+            if rule_key in RULE_CATALOG and not db.is_rule_enabled(rule_key):
+                continue
+            result = rule(new_log)
+            if result:
+                result["timestamp"] = _now()
+                result["log_id"] = new_log["id"]
+                result["id"] = db.insert_alert(result)
+                triggered.append(result)
+        except Exception as e:
+            print(f"[RULES] {rule_key} failed on log {new_log.get('id')}: {e}")
             continue
-        result = rule(new_log)
-        if result:
-            result["timestamp"] = _now()
-            result["log_id"] = new_log["id"]
-            alert_id = db.insert_alert(result)
-            result["id"] = alert_id
-            if rule_key in RULE_CATALOG:
-                db.record_rule_hit(rule_key, result["timestamp"])
-            notifier.notify_if_needed(result)
-            soar.check_playbooks(result)
-            correlation.check_correlation(result)
-            triggered.append(result)
+        if not result:
+            continue
+        follow_ups = [(soar.check_playbooks, (result,)), (correlation.check_correlation, (result,)),
+                      (notifier.notify_if_needed, (result,))]
+        if rule_key in RULE_CATALOG:
+            follow_ups.insert(0, (db.record_rule_hit, (rule_key, result["timestamp"])))
+        for step, args in follow_ups:
+            try:
+                step(*args)
+            except Exception as e:
+                print(f"[RULES] {getattr(step, '__name__', step)} failed for alert {result['id']}: {e}")
     return triggered

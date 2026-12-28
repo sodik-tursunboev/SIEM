@@ -72,7 +72,9 @@ def rule_new_source_ip(new_log: dict):
         return None
 
     known_ips = {h["source_ip"] for h in history if h["source_ip"]}
-    if known_ips and new_log["source_ip"] not in known_ips:
+    # An account that has only ever logged on locally has no known address, so
+    # its first remote logon is new by definition.
+    if new_log["source_ip"] not in known_ips:
         return {
             "rule_name": "Anomaly - Login From New Source IP",
             "severity": "Medium",
