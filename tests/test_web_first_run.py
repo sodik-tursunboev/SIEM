@@ -165,7 +165,29 @@ class StoredSecrets(unittest.TestCase):
                 "flask.Flask.run = lambda self, host, port, debug: print(f'KEY={host} {port} {debug}')\n"
                 "runpy.run_path('app.py', run_name='__main__')")
         with tempfile.TemporaryDirectory() as data:
-            self.assertEqual(self.run_app(data, code, SIEM_HOST="127.0.0.1", SIEM_PORT="5001"), "127.0.0.1 5001 False")
+            self.assertEqual(self.run_app(data, code, SIEM_HOST="0.0.0.0", SIEM_PORT="5001"), "0.0.0.0 5001 False")
+            # and without it only this computer can reach the login page
+            self.assertEqual(self.run_app(data, code, SIEM_HOST=""), "127.0.0.1 5000 False")
+
+    def test_the_syslog_port_is_opened_with_the_rest(self):
+        code = ("import socket, syslog_listener as s\n"
+                "class Socket:\n"
+                "    def __init__(self, *a): pass\n"
+                "    def bind(self, address): print('KEY=' + address[0]); raise SystemExit\n"
+                "socket.socket = Socket\n"
+                "s.run_syslog_listener()")
+        with tempfile.TemporaryDirectory() as data:
+            for host, own, expected in (("", "", "127.0.0.1"), ("0.0.0.0", "", "0.0.0.0"),
+                                        ("0.0.0.0", "127.0.0.1", "127.0.0.1"), ("", "0.0.0.0", "0.0.0.0")):
+                with self.subTest(host=host, own=own):
+                    self.assertEqual(self.run_app(data, code, SIEM_HOST=host, SIEM_SYSLOG_BIND=own), expected)
+
+    def test_an_open_unencrypted_siem_says_so(self):
+        code = "import paths; print('KEY=' + paths.exposure_note())"
+        with tempfile.TemporaryDirectory() as data:
+            self.assertIn("Only this computer", self.run_app(data, code, SIEM_HOST=""))
+            self.assertIn("WARNING", self.run_app(data, code, SIEM_HOST="0.0.0.0", SIEM_HTTPS=""))
+            self.assertNotIn("WARNING", self.run_app(data, code, SIEM_HOST="0.0.0.0", SIEM_HTTPS="1"))
 
     def test_the_build_script_asks_for_the_patched_packager(self):
         """Unquoted, cmd.exe reads ">" as "write the output to a file"."""

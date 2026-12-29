@@ -14,9 +14,9 @@ sending device, point it at 5514. If you need to receive on the real
 default port 514, run this specific process elevated and change the port.
 
 Syslog has no authentication: whoever can reach the port can send any line,
-for any host name, from a forged address. It listens on every network interface
-by default; set SIEM_SYSLOG_BIND=127.0.0.1 if no other device sends to it. The
-address a line came from is stored as sender_ip.
+for any host name, from a forged address. So it listens on this computer only,
+until SIEM_HOST opens the whole SIEM to the network or SIEM_SYSLOG_BIND=0.0.0.0
+opens this port alone. The address a line came from is stored as sender_ip.
 
 Run standalone: python syslog_listener.py
 Or launched automatically by app.py in a background thread.
@@ -31,6 +31,7 @@ from datetime import datetime
 import collector
 import database as db
 import linux_rules
+import paths
 
 DEFAULT_PORT = 5514
 
@@ -97,7 +98,7 @@ def _save_syslog_event(parsed):
 
 
 def run_syslog_listener(port=DEFAULT_PORT, bind_addr=None):
-    bind_addr = bind_addr or os.environ.get("SIEM_SYSLOG_BIND") or "0.0.0.0"
+    bind_addr = bind_addr or os.environ.get("SIEM_SYSLOG_BIND") or paths.bind_host()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.bind((bind_addr, port))

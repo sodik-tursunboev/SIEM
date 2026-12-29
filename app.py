@@ -749,9 +749,8 @@ if __name__ == "__main__":
     port = int(os.environ.get("SIEM_PORT", "5000"))
     print(f"Dashboard: http://127.0.0.1:{port}")
     print(f"On-demand reports: http://127.0.0.1:{port}/api/report/daily  or  /weekly")
-    # host="0.0.0.0" is required for VMs/other machines to reach this at
-    # all - the default (127.0.0.1) only accepts connections from this
-    # same machine, which silently blocks every forwarder and remote
-    # dashboard access regardless of firewall rules. SIEM_HOST=127.0.0.1
-    # keeps it to this machine, as in launcher.py.
-    app.run(debug=False, host=os.environ.get("SIEM_HOST", "0.0.0.0"), port=port)
+    # This machine only, as in launcher.py. Forwarders on VMs and other
+    # machines need SIEM_HOST=0.0.0.0: it is a choice, not a default, because
+    # it shows the login page to everyone on the same network.
+    print(paths.exposure_note())
+    app.run(debug=False, host=paths.bind_host(), port=port)

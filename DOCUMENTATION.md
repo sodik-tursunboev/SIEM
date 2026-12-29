@@ -378,6 +378,45 @@ sees.
 This also protects the AI incident summary feature, which calls a paid
 API. That route is gated at Analyst, so demo visitors cannot invoke it.
 
+### 7.3 Receiving events from other machines
+
+By default only the computer it runs on can reach the SIEM: `python app.py`,
+`launcher.py` and the executable all listen on 127.0.0.1. Older versions of
+`app.py` listened on every network.
+
+**On a private lab network** (host-only VMs), open it without encryption:
+
+```
+set SIEM_HOST=0.0.0.0
+python app.py windows
+```
+
+The console then warns that passwords and the forwarder key can be read on the
+way. This also opens the syslog port (UDP 5514).
+
+**On any other network**, put an HTTPS server in front and leave `SIEM_HOST`
+unset, so that nobody can go around it. With [Caddy](https://caddyserver.com),
+where 192.168.56.1 is the address of the SIEM machine:
+
+```
+set SIEM_HTTPS=1
+set SIEM_TRUSTED_PROXY=1
+python launcher.py
+caddy reverse-proxy --from https://192.168.56.1 --to 127.0.0.1:5000 --internal-certs
+```
+
+Caddy makes its own certificate authority. Copy its `root.crt`
+(`%AppData%\Caddy\pki\authorities\local\root.crt`; never the `.key` files next
+to it) to each forwarder machine and set there:
+
+```
+set SIEM_URL=https://192.168.56.1
+set REQUESTS_CA_BUNDLE=C:\siem\root.crt
+```
+
+Without that file the forwarder refuses to connect. Syslog has no encryption and
+no login in any setup: `SIEM_SYSLOG_BIND=0.0.0.0` opens its port alone.
+
 ---
 
 ## 8. Reference
@@ -388,7 +427,8 @@ API. That route is gated at Analyst, so demo visitors cannot invoke it.
 |---|---|---|
 | `SIEM_MODE` | `windows` on Windows | `demo` for simulated events |
 | `SIEM_PORT` | `5000` | Listening port |
-| `SIEM_HOST` | `127.0.0.1` | Bind address |
+| `SIEM_HOST` | `127.0.0.1` | Who can reach it: this computer only, or `0.0.0.0` for the network (7.3) |
+| `SIEM_SYSLOG_BIND` | as `SIEM_HOST` | The same for the syslog port alone |
 | `SIEM_DATA_DIR` | Per-user path | Override writable data location |
 | `SIEM_HTTPS` | unset | `1` enables Secure cookies and HSTS |
 | `SIEM_PUBLIC_DEMO` | unset | `1` enables hosted demo restrictions |

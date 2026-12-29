@@ -285,7 +285,7 @@ def check_connectivity():
             print(f"Unexpected response: {r.status_code} {r.text[:200]}")
     except requests.RequestException as e:
         print(f"Could not reach {SIEM_URL} at all: {e}")
-        print("Check: is the SIEM running with host='0.0.0.0'? Is Windows Firewall on the "
+        print("Check: was the SIEM started with SIEM_HOST=0.0.0.0? Is Windows Firewall on the "
               "SIEM machine allowing port 5000? Can this VM even ping the SIEM machine's IP?")
     return False
 

@@ -205,6 +205,8 @@ SIEM_INGEST_KEY=...               # shared secret for remote forwarders (auto-ge
 
 ## Remote forwarding setup
 
+The SIEM listens on its own computer only. Start it with `SIEM_HOST=0.0.0.0` to receive events from VMs on a private lab network; for any other network put HTTPS in front ([how](DOCUMENTATION.md#73-receiving-events-from-other-machines)).
+
 Copy `forwarder.py` alone to any remote Windows machine (VM, server) — no other project files needed there.
 
 ```bash

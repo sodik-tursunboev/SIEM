@@ -23,10 +23,8 @@ the first start. Until you change it (My Account page) it is also in
 and choose "Run as administrator".** Without it Windows refuses access to that
 log: the console says so, and only the System log is collected.
 
-The dashboard is reachable from this computer only. The syslog receiver is not:
-it listens on UDP port 5514 on every network interface, and anyone who can reach
-it can send it lines. If no other device sends syslog to it, close it with
-`set SIEM_SYSLOG_BIND=127.0.0.1` before starting.
+The dashboard and the syslog receiver (UDP port 5514) are reachable from this
+computer only. To collect from other machines see DOCUMENTATION.md 7.3.
 
 ## Where your data lives
     %LOCALAPPDATA%\MiniSIEM\

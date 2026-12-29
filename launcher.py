@@ -28,7 +28,9 @@ import threading
 import time
 import webbrowser
 
-HOST = os.environ.get("SIEM_HOST", "127.0.0.1")
+import paths
+
+HOST = paths.bind_host()
 PORT = int(os.environ.get("SIEM_PORT", "5000"))
 
 
@@ -49,7 +51,6 @@ def _open_browser_when_ready():
 
 
 def main():
-    import paths
     import database as db
     import rules
     import saved_queries
@@ -91,6 +92,7 @@ def main():
 
     print(f"  Mode: {mode}")
     print(f"  Dashboard: http://127.0.0.1:{PORT}")
+    print(f"  {paths.exposure_note()}")
     print("  Close this window or press Ctrl+C to stop.")
     print("=" * 68)
     print()

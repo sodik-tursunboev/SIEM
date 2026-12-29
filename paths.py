@@ -46,6 +46,26 @@ APP_NAME = "MiniSIEM"
 MAX_REQUEST_BYTES = 1024 * 1024
 
 
+def bind_host() -> str:
+    """Where the dashboard, the event API and the syslog port listen: this
+    computer only, unless SIEM_HOST opens them (0.0.0.0 is every network this
+    computer is on)."""
+    return os.environ.get("SIEM_HOST") or "127.0.0.1"
+
+
+def exposure_note():
+    """What to print at the start about who can reach this SIEM."""
+    host = bind_host()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return ("Only this computer can reach it. To receive events from other machines set "
+                "SIEM_HOST=0.0.0.0 (DOCUMENTATION.md 7.3).")
+    if os.environ.get("SIEM_HTTPS") == "1":
+        return f"Open to the network on {host}. Only the HTTPS server in front of it should reach this port."
+    return (f"WARNING: open to the network on {host}, without encryption. Passwords and the forwarder "
+            "key can be read on the way. Use it on a private lab network only, or put HTTPS in front "
+            "(DOCUMENTATION.md 7.3).")
+
+
 def is_frozen() -> bool:
     """True when running inside a PyInstaller bundle."""
     return getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")
