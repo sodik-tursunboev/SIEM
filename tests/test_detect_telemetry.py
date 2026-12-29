@@ -151,14 +151,17 @@ class UnderLoad(DetectionTestCase):
         failed = forwarded("Security", 4625, TargetUserName="bob", IpAddress="10.0.0.9")
         ssh = syslog("sshd", "Failed password for root from 10.0.0.9 port 9 ssh2")
         dns = forwarded("Sysmon", 22, Image="x", QueryName="a.example")
+        events = (("failed logon", failed), ("ssh", ssh), ("dns", dns), ("process", process("whoami")),
+                  ("group", forwarded("Security", 4732, MemberName="eve", TargetUserName="Administrators")))
+        # Compared with the same machine's own speed, because a fixed limit fails on a slow one.
+        quiet = {name: self.cost(event) for name, event in events}
         self.fill(10000, process("notepad"), lambda i: {"user": f"other{i}"})
         self.fill(10000, failed, lambda i: {"user": f"n{i}"})
         self.fill(10000, ssh, lambda i: {"user": f"n{i}"})
         self.fill(10000, dns)
-        for name, event in (("failed logon", failed), ("ssh", ssh), ("dns", dns), ("process", process("whoami")),
-                            ("group", forwarded("Security", 4732, MemberName="eve", TargetUserName="Administrators"))):
+        for name, event in events:
             with self.subTest(event=name):
-                self.assertLess(self.cost(event), 0.1)
+                self.assertLess(self.cost(event), 8 * quiet[name])
 
     def test_a_flood_does_not_hide_an_attack(self):
         failed = forwarded("Security", 4625, TargetUserName="bob", IpAddress="10.0.0.9")
