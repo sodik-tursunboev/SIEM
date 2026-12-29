@@ -93,6 +93,43 @@ class DeliveryTests(ForwarderCase):
         self.poll()
         self.assertEqual(len(self.sent), 3)
 
+    def run_program(self, polls=1, **values):
+        """main() for some polls, as after a start of the program."""
+        polls = iter(range(polls - 1))
+        with patch.object(forwarder, "INGEST_KEY", "k"), patch.object(forwarder, "check_connectivity", lambda: True), \
+                patch.object(forwarder, "LOG_SOURCES", [self.channel]), \
+                patch.object(forwarder.time, "sleep", lambda _: next(polls)), redirect_stdout(self.output):
+            with self.assertRaises(StopIteration):
+                forwarder.main()
+
+    def test_what_happens_while_it_is_stopped_is_sent_at_the_next_start(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(forwarder, "STATE_FILE", os.path.join(folder, "state.json")):
+            self.run_program()  # the first start begins now: nothing older is sent
+            later = "2099-01-01T10:00:00.0000000+00:00"
+            self.log.add(at=later, TargetUserName="running")
+            self.run_program()
+            self.log.add(at=later, TargetUserName="stopped")  # nobody is watching
+            self.run_program()
+            self.run_program()  # and not a second time
+        self.assertEqual([e["user"] for e in self.sent], ["running", "stopped"])
+
+    def test_the_state_file_cannot_change_the_command(self):
+        good = "2026-12-28T10:00:00.0000000+00:00"
+        for bad in ("", "{", "[]", '{"Security": 5}', '{"Security": ["%s", -1]}' % good,
+                    '{"Security": ["%s", true]}' % good, '{"Security": ["%s", "7"]}' % good,
+                    '{"Security": ["2026-12-28T10:00:00\'}; calc; @{x=\'", 0]}', '{"Security": [null, 1]}'):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as folder, redirect_stdout(self.output), \
+                    patch.object(forwarder, "STATE_FILE", os.path.join(folder, "state.json")):
+                with open(forwarder.STATE_FILE, "w") as f:
+                    f.write(bad)
+                start, record = forwarder._load_state()["Security"]
+                self.assertEqual((start[:2], record), ("20", 0))
+                self.assertNotIn("calc", start)
+                self.assertGreater(start, "2026-12-28T10:00:01")
+                forwarder._save_state({"Security": (good, 7)})
+                self.assertEqual(forwarder._load_state()["Security"], (good, 7))
+
     def test_an_event_the_siem_refuses_does_not_hold_up_the_rest(self):
         for user in ("ann", "bob", "eve"):
             self.log.add(TargetUserName=user)

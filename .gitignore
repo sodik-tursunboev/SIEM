@@ -5,6 +5,7 @@ ingest_key.txt
 
 # Local data
 siem.db
+forwarder_state.json
 reports/
 
 # Python

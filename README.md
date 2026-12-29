@@ -216,6 +216,8 @@ set SIEM_INGEST_KEY=<from ingest_key.txt on the main SIEM>
 python forwarder.py    # run as Administrator
 ```
 
+It remembers how far it got (`forwarder_state.json` beside it), so what happened while it was stopped is sent at the next start.
+
 Forwards Security, System, and Sysmon (if installed) via PowerShell's `Get-WinEvent` — reliable structured field extraction, no native message-formatting quirks.
 
 ## Project structure

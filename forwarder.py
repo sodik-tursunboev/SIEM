@@ -54,9 +54,11 @@ source - including modern manifest-based events like Security-Auditing
 4688 with command-line auditing enabled, and Sysmon's structured
 EventData. This avoids needing pywin32 at all.
 
-WHEN THE SIEM IS DOWN: events stay in the Windows log and are sent once it
-answers again. Only this running program knows how far it got, though: what
-happens while it is NOT running is never forwarded.
+WHEN THE SIEM IS DOWN, OR THIS PROGRAM IS NOT RUNNING: events stay in the
+Windows log and are sent later. How far it got is kept in forwarder_state.json
+next to this file; delete that file to start from now instead. The very first
+start begins at that moment. What Windows overwrites before it is read is lost,
+and the console says how much.
 
 To test connectivity BEFORE setting up continuous forwarding, this script
 pings the SIEM's /api/ingest/ping endpoint first and tells you clearly if
@@ -352,10 +354,50 @@ def _run_powershell_json(command):
     return data
 
 
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forwarder_state.json")
+
+
 def _init_state():
     # Start from "now" (in LOCAL time, not UTC - see note in _poll_channel)
     # so we only forward events from this point onward.
     return datetime.now().astimezone().isoformat(), 0
+
+
+def _load_state():
+    """Where the last run stopped in each log. Without it, stopping this
+    program was a way to do anything unseen: only new events were read after a
+    restart. Both values end up in a PowerShell command, so nothing but a plain
+    time and number is taken from the file."""
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            kept = json.load(f)
+        kept = kept if isinstance(kept, dict) else {}
+    except FileNotFoundError:
+        kept = {}
+    except (OSError, ValueError) as e:
+        say(f"[STATE] Could not read {STATE_FILE}, starting from now: {e}")
+        kept = {}
+    state = {}
+    for friendly, _ in LOG_SOURCES:
+        try:
+            start, record = kept[friendly]
+            good = (type(record) is int and 0 <= record < 10 ** 20
+                    and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,16}(Z|[+-][0-9]{2}:[0-9]{2})?", start))
+        except (KeyError, TypeError, ValueError):
+            good = False
+        state[friendly] = (start, record) if good else _init_state()
+        if good:
+            say(f"[{friendly}] Continuing where the last run stopped ({start}).")
+    return state
+
+
+def _save_state(state):
+    try:
+        with open(STATE_FILE + ".new", "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.replace(STATE_FILE + ".new", STATE_FILE)  # whole or not at all, also in a crash
+    except OSError as e:
+        say(f"[STATE] Could not save the position, a restart would start from now: {e}")
 
 
 def _is_self_generated_noise(fields: dict, out_event_type: str) -> bool:
@@ -513,12 +555,14 @@ def main():
     if not check_connectivity():
         sys.exit(1)
 
-    state = {friendly: _init_state() for friendly, _ in LOG_SOURCES}
+    state = _load_state()
+    _save_state(state)
 
     print(f"Forwarding from {platform.node()} to {SIEM_URL} "
           f"({', '.join(f for f, _ in LOG_SOURCES)}) - polling every {POLL_SECONDS}s. Ctrl+C to stop.")
     while True:
         backlog = False
+        before = dict(state)
         for friendly, channel in LOG_SOURCES:
             last_time, last_record = state[friendly]
             try:
@@ -526,6 +570,8 @@ def main():
             except Exception as e:
                 say(f"[{friendly} ERROR] Will retry: {e!r}")
             backlog = backlog or (last_record and state[friendly][1] - last_record >= BATCH_SIZE)
+        if state != before:
+            _save_state(state)
         if not backlog:
             time.sleep(POLL_SECONDS)
 
