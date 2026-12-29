@@ -137,9 +137,9 @@ A defect caught before shipping
 
 The Content-Security-Policy was first written as script-src 'self' — the textbook-correct directive, which would have broken the entire dashboard. All 18 templates carry inline <script> blocks; the browser would have refused to execute every one of them.
 
-'unsafe-inline' was added back with the tradeoff documented in the source rather than left implicit. This genuinely weakens CSP's XSS containment. The correct fix is per-request nonces, which requires modifying all 18 templates. The remaining directives still hold: no external script origins, no framing, no object/embed, base-uri locked.
+'unsafe-inline' was added back with the tradeoff documented in the source rather than left implicit. This genuinely weakens CSP's XSS containment. The remaining directives still held: no external script origins, no framing, no object/embed, base-uri locked.
 
-Documenting a limitation is not the same as fixing it, and the code says so.
+Documenting a limitation is not the same as fixing it. It is fixed now: every page's own scripts carry a nonce that changes with each response, inline handlers are gone, and 'unsafe-inline' is no longer in script-src. It stays in style-src, where it can deface a page but not run code.
 
 Dependency scanning
 
@@ -149,7 +149,7 @@ flask     3.0.3   PYSEC-2026-2151   → 3.1.3
 requests  2.32.3  PYSEC-2026-1872   → 2.32.4
 requests  2.32.3  PYSEC-2026-2275   → 2.33.0
 
-Resolved. Re-scan clean.
+Resolved. A later scan in December 2026 found that reportlab's dependency Pillow, pinned at 11.0.0, had many published advisories. None was reachable here, because the app opens no images. It is now 13.0.0, with one open advisory (CVE-2026-137940) that has no fixed release yet.
 
 Hosted deployment
 
@@ -193,7 +193,7 @@ python app.py demo        # simulated data, works on any OS
 python app.py windows     # real Windows Event Log + Sysmon collection (run as Administrator)
 ```
 
-Open `http://127.0.0.1:5000`. First login: `admin` / `admin123` — **change this immediately** under My Account.
+Open `http://127.0.0.1:5000`. First login: `admin`, with the random password that the console window shows at the first start (also in `initial_admin_password.txt` in the data folder until you change it under My Account). Set `SIEM_ADMIN_PASSWORD` to choose it yourself.
 
 Optional environment variables:
 ```bash
@@ -249,8 +249,8 @@ mini_siem/
 
 - SQLite — not built for high-volume production log ingestion or concurrent writes at scale
 - HTTP, not HTTPS — fine on an isolated lab/VM network, not for anything internet-facing
-- Sigma support covers common single/multi-selection AND/OR condition patterns, not the full specification
-- No automated test suite committed to the repo — every feature was tested extensively during development (live attack simulations, real browser automation, API-level verification) but that testing isn't preserved as re-runnable code yet
+- Sigma support covers the condition grammar (and, or, not, parentheses, `1 of`, `all of`) and the common field modifiers, not the full specification. A rule that uses anything else is refused with a reason instead of being half-evaluated
+- The test suite (`python -m unittest discover -s tests`) checks the logic with synthetic events. It does not replace a run against a real machine: Sysmon collection and the attack runner are only tested by hand
 - Single-node — no clustering or horizontal scaling
 - Account lockout carries the same tradeoff every lockout policy does: an attacker who knows a valid username could deliberately trigger it as denial-of-service against that user
 

@@ -325,8 +325,9 @@ requests  2.32.3   PYSEC-2026-1872  2.32.4
 requests  2.32.3   PYSEC-2026-2275  2.33.0
 ```
 
-Remediated by pinning Flask 3.1.3 and requests 2.33.0. Re-scan returns
-no known vulnerabilities.
+Remediated by pinning Flask 3.1.3 and requests 2.33.0.
+
+A later scan in December 2026 found that reportlab's dependency Pillow, pinned at 11.0.0, had many published advisories. None was reachable here, because the app opens no images. It is now 13.0.0, with one open advisory (CVE-2026-137940) that has no fixed release yet.
 
 Neither package was outdated by neglect — both were current when
 pinned. This is the argument for scanning on a schedule rather than at

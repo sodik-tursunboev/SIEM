@@ -29,8 +29,9 @@ Double-click `MiniSIEM.exe`. A console window opens showing live
 detections and the dashboard opens in your default browser
 automatically.
 
-First login is `admin` / `admin123`. Change it immediately from
-**User Management**.
+First login is `admin` with the random password that the console window
+shows at the first start. It is also in `initial_admin_password.txt` in the
+data folder until you change it under **My Account**.
 
 ### Building the executable from source
 
@@ -115,7 +116,7 @@ Five modules resolved file paths relative to their own source file:
 DB_PATH     = os.path.join(os.path.dirname(__file__), "siem.db")
 KEY_FILE    = os.path.join(os.path.dirname(__file__), "ingest_key.txt")
 REPORTS_DIR = os.path.join(os.path.dirname(__file__), "reports")
-RULES_DIR   = os.path.join(os.path.dirname(__file__), "sigma_rules")
+RULES_DIR   = os.path.join(os.path.dirname(__file__), "sigma_rules")   # examples; rules you add go to the data folder
 _SECRET_PATH= os.path.join(os.path.dirname(__file__), "instance_secret.key")
 ```
 
@@ -283,7 +284,7 @@ Applied to every route via `@app.after_request`:
 - `Content-Security-Policy`
 - `X-Frame-Options: DENY`
 - `X-Content-Type-Options: nosniff`
-- `Referrer-Policy: no-referrer`
+- `Referrer-Policy: same-origin`
 - `Permissions-Policy` — geolocation, microphone, camera disabled
 - `Strict-Transport-Security` — enabled only when `SIEM_HTTPS=1`
 
@@ -313,8 +314,10 @@ ignored. Proper fix is per-request nonces.
 The remaining directives still hold: no external script origins, no
 framing, no object/embed, `base-uri` locked to self.
 
-This is a genuine weakening of the policy, not a clean win. The correct
-fix is per-request nonces, which requires modifying all 18 templates.
+This was a genuine weakening of the policy, not a clean win. It has since
+been fixed properly: each response has its own nonce for the page's own
+scripts, the inline handlers are gone, and `'unsafe-inline'` is no longer in
+`script-src`. It stays in `style-src`, where it cannot run code.
 
 ### 6.5 Dependency scanning
 
@@ -329,8 +332,9 @@ requests  2.32.3   PYSEC-2026-1872  2.32.4
 requests  2.32.3   PYSEC-2026-2275  2.33.0
 ```
 
-Resolved by pinning Flask 3.1.3 and requests 2.33.0. Re-scan returns
-clean.
+Resolved by pinning Flask 3.1.3 and requests 2.33.0.
+
+A later scan in December 2026 found that reportlab's dependency Pillow, pinned at 11.0.0, had many published advisories. None was reachable here, because the app opens no images. It is now 13.0.0, with one open advisory (CVE-2026-137940) that has no fixed release yet.
 
 ### 6.6 Not applicable
 
@@ -388,7 +392,8 @@ API. That route is gated at Analyst, so demo visitors cannot invoke it.
 | `SIEM_DATA_DIR` | Per-user path | Override writable data location |
 | `SIEM_HTTPS` | unset | `1` enables Secure cookies and HSTS |
 | `SIEM_PUBLIC_DEMO` | unset | `1` enables hosted demo restrictions |
-| `SIEM_ADMIN_PASSWORD` | — | Required when `SIEM_PUBLIC_DEMO=1` |
+| `SIEM_ADMIN_PASSWORD` | random | First admin password. Required when `SIEM_PUBLIC_DEMO=1` |
+| `SIEM_TRUSTED_PROXY` | unset | `1` behind exactly one reverse proxy, so the login limits see the visitor's address |
 | `SIEM_INGEST_KEY` | generated | Shared secret for forwarders |
 | `ANTHROPIC_API_KEY` | — | AI incident summaries |
 
