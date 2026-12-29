@@ -42,7 +42,12 @@ class SyslogTests(TempDatabase):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
-        bound = []
+        bound, finished = [], []
+        save = syslog._save_syslog_event
+
+        def finish(parsed):  # stored is not finished: the rules run after that, on the same database
+            save(parsed)
+            finished.append(parsed)
 
         class Socket(socket.socket):
             def bind(self, address):
@@ -50,7 +55,7 @@ class SyslogTests(TempDatabase):
                 super().bind(address)
 
         with patch.dict(os.environ, SIEM_SYSLOG_BIND="127.0.0.1"), patch.object(syslog.socket, "socket", Socket), \
-                redirect_stdout(io.StringIO()):
+                patch.object(syslog, "_save_syslog_event", finish), redirect_stdout(io.StringIO()):
             syslog.start_syslog_listener_thread(port)
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
                 deadline = time.time() + 10
@@ -59,7 +64,7 @@ class SyslogTests(TempDatabase):
                 for data in (b"", b"\xff\x00\xfe", b"<" + b"9" * 9000, b"\n" * 100, b"x" * 60000,
                              b"<38>Dec 28 10:00:00 web1 app: still here"):
                     sender.sendto(data, ("127.0.0.1", port))
-                while time.time() < deadline and db.search_logs(query='message:"still here"')[1] == 0:
+                while time.time() < deadline and not any("still here" in str(f) for f in finished):
                     time.sleep(0.05)
             self.assertEqual(db.search_logs(query='message:"still here"')[1], 1)
         self.assertEqual(bound, [("127.0.0.1", port)])
